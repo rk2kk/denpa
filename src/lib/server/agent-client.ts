@@ -318,7 +318,11 @@ export async function fetchAgent(
   path: string,
   init: RequestInit = {},
 ): Promise<Response> {
+  // 平文 http のエージェント (t-agent など TLS を喋らないもの) は組まずに呼ぶ。
+  // 上流の相互 TLS / 合言葉は https のときだけ適用する。
+  const plain = target.origin.startsWith("http://");
   const attempt = async (): Promise<Response> => {
+    if (plain) return fetch(`${target.origin}${path}`, init);
     const ca = agentCert(target.id);
     if (ca === null) throw new NeedsPairing();
     try {
@@ -333,7 +337,7 @@ export async function fetchAgent(
   };
   try {
     const res = await attempt();
-    if (res.status !== 403 || target.pair === null) return res;
+    if (plain || res.status !== 403 || target.pair === null) return res;
     if (!(await notPaired(res))) return res;
   } catch (error) {
     if (!(error instanceof NeedsPairing)) throw error;

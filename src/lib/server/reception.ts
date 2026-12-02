@@ -102,8 +102,10 @@ export function recordFailed(
   const failures = (row?.failures ?? 0) + (recount ? 1 : 0);
   const since = row?.failing_since ?? at;
   const others = othersReceived(agent, type, channel, since);
-  // 外すのは衛星だけ。地上波・CATV・SKY はスキャンで受信できたものだけが入っている (続けて選局できないときは知らせるだけ)
-  const unreceivable = isSatellite(type) && failures >= MARK_AFTER && others;
+  // フォーク: 地上波も受信不可を記録し、その TS を別のエージェントが受けられるときはそちらへ切り替える
+  // (DT295 は主要局のみ、t-agent はテレビ内の地上波をカバーする構成のため)。CATV・SKY は据え置き。
+  const eligible = isSatellite(type) || type === "GR";
+  const unreceivable = eligible && failures >= MARK_AFTER && others;
   orm()
     .insert(channelReception)
     .values({

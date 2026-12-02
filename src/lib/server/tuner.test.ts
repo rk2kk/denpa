@@ -6,8 +6,10 @@ import { join } from "node:path";
 import { fakeAgentTls, fakeAgentUrl } from "./fake-agent";
 import { trustFakeAgent } from "./fake-agent-trust";
 import {
+  type AgentChannel,
   type AgentTuner,
   expectTransport,
+  normalizeAgentChannels,
   openChannelStream,
   programKey,
   recordingHolds,
@@ -27,6 +29,18 @@ describe("局と番組の ID", () => {
     expect(serviceKey(32391, 23608, "GR")).toBe(3239123608);
     expect(serviceKey(4, 151, "BS")).toBe(400151);
     expect(programKey(4, 151, 1, "BS")).toBe(40015100001);
+  });
+
+  test("CS の network_id 7 を 6 に正規化して DT295 と t-agent の局を共用する", () => {
+    const ch: AgentChannel[] = [
+      { type: "CS", channel: "CS04:28736", networkId: 7, transportStreamId: 28736, remoteControlKeyId: null, transport: "ts", services: [] },
+      { type: "CS", channel: "CS02:24608", networkId: 6, transportStreamId: 24608, remoteControlKeyId: null, transport: "ts", services: [] },
+      { type: "BS", channel: "BS01:16400", networkId: 4, transportStreamId: 16400, remoteControlKeyId: null, transport: "ts", services: [] },
+    ];
+    const out = normalizeAgentChannels(ch);
+    expect(out[0]!.networkId).toBe(6);
+    expect(out[1]!.networkId).toBe(6);
+    expect(out[2]!.networkId).toBe(4);  // BS は据え置き
   });
 
   test("CATV が再送信する BS の局は、同じ original_network_id と service_id でもアンテナの BS と別の ID になる", () => {

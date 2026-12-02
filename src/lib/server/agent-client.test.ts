@@ -12,6 +12,7 @@ import {
   parseAgentUrl,
   primaryAgent,
   rememberAgentCert,
+  syncEnvAgents,
 } from "./agents";
 import { config } from "./config";
 import {
@@ -46,8 +47,10 @@ describe("parseAgentUrl", () => {
     });
   });
 
-  test("http:// は誤り (平文では繋がない)", () => {
-    expect(() => parseAgentUrl("http://tuner-agent:25252")).toThrow("https://");
+  test("http:// も読む (平文のエージェント)", () => {
+    expect(parseAgentUrl("http://tuner-agent:25252").origin).toBe(
+      "http://tuner-agent:25252",
+    );
   });
 
   test("ホスト名は小文字にそろえる (大文字と小文字だけが違う URL を別のエージェントにしない)", () => {
@@ -119,6 +122,28 @@ describe("fetchAgent", () => {
       expect(savedCert()).toBe(fakeAgentIdentity().cert);
       expect(existsSync(`${dir}/tls/denpa.key`)).toBe(true);
       expect(existsSync(`${dir}/tls/agent.crt`)).toBe(false);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("平文 http のエージェントは組まずにそのまま呼ぶ", async () => {
+    let seenPath = "";
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        seenPath = new URL(req.url).pathname;
+        return Response.json({ ok: true });
+      },
+    });
+    try {
+      config.agentUrl = `http://127.0.0.1:${server.port}`;
+      syncEnvAgents();
+      const res = await toPrimary("/denpa/tuners");
+      expect(await res.json()).toEqual({ ok: true });
+      expect(seenPath).toBe("/denpa/tuners");
+      expect(savedCert()).toBeNull();
     } finally {
       server.stop(true);
     }
@@ -224,8 +249,8 @@ describe("fetchAgent", () => {
   });
 
   test("書き方の誤りは、呼んだときに返す", async () => {
-    config.agentUrl = "http://tuner-agent:25252";
-    await expect(toPrimary("/denpa/tuners")).rejects.toThrow("https://");
+    config.agentUrl = "ftp://tuner-agent:25252";
+    await expect(toPrimary("/denpa/tuners")).rejects.toThrow();
   });
 });
 

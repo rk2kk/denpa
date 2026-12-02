@@ -32,14 +32,16 @@ export interface Agent {
   pair: string | null;
 }
 
-/** `TUNER_AGENT_URL` の 1 台ぶんを読む。`https://` でなければ誤り */
+/** `TUNER_AGENT_URL` の 1 台ぶんを読む。https / 平文 http を許す */
 export function parseAgentUrl(raw: string): AgentTarget {
   const hash = raw.indexOf("#");
   const base = (hash < 0 ? raw : raw.slice(0, hash)).replace(/\/+$/, "");
   const fragment = hash < 0 ? "" : raw.slice(hash + 1);
-  if (!/^https:\/\//i.test(base)) {
+  // このフォークは平文 http も許す。t-agent のような TLS を喋らない
+  // エージェントを繋ぐため (HTTPS のときだけ相互 TLS で組む)。
+  if (!/^https?:\/\//i.test(base)) {
     throw new Error(
-      "TUNER_AGENT_URL は https:// で書きます (エージェントとは TLS で繋ぎます。docs/agent.md)",
+      "TUNER_AGENT_URL は https:// または http:// で書きます (docs/agent.md)",
     );
   }
   const url = URL.parse(base);

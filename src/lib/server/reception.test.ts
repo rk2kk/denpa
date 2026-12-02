@@ -73,11 +73,18 @@ describe("受信できないと決める", () => {
     expect(unreceivableChannels(A).size).toBe(0);
   });
 
-  test("地上波は決めない (スキャンで受信できたものだけが入っている。知らせるだけ)", () => {
+  test("地上波も 2 回続けて受信できなければ決める (フォーク: DT295/t-agent の自動切り替え)", () => {
     recordReceived(A, "GR", "T16", T0);
     recordFailed(A, "GR", "T27", T0 + HOUR);
     recordReceived(A, "GR", "T16", T0 + 2 * HOUR);
-    expect(recordFailed(A, "GR", "T27", T0 + 3 * HOUR)).toBe(false);
+    expect(recordFailed(A, "GR", "T27", T0 + 3 * HOUR)).toBe(true);
+    expect(unreceivableChannels(A)).toEqual(new Set(["GR:T27"]));
+  });
+
+  test("地上波は同じ周回の失敗は 1 回と数える", () => {
+    recordReceived(A, "GR", "T16", T0);
+    recordFailed(A, "GR", "T27", T0 + HOUR);
+    expect(recordFailed(A, "GR", "T27", T0 + HOUR + 1)).toBe(false);
     expect(unreceivableChannels(A).size).toBe(0);
   });
 

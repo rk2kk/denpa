@@ -249,8 +249,20 @@ function put(agent: Agent, path: string, body: unknown): Promise<Response> {
 }
 
 /** エージェントの控えのチャンネル */
+/**
+ * エージェントから受け取ったチャンネルを正規化する (denpa-dt295-patches)。
+ * DT295 は CS の network_id を 6 と 7 に分けて返すが、t-agent は 6 に統一している。
+ * 同じ局が `(type, network_id, service_id)` の別キーになると番組一覧が重複するので、
+ * CS の network_id 7 を 6 に揃える。BS / GR は据え置き。
+ */
+export function normalizeAgentChannels(channels: AgentChannel[]): AgentChannel[] {
+  return channels.map((ch) =>
+    ch.type === "CS" && ch.networkId === 7 ? { ...ch, networkId: 6 } : ch,
+  );
+}
+
 export async function getChannels(agent: Agent): Promise<AgentChannel[]> {
-  return get(agent, "/denpa/channels", array(AGENT_CHANNEL));
+  return normalizeAgentChannels(await get(agent, "/denpa/channels", array(AGENT_CHANNEL)));
 }
 
 /**
