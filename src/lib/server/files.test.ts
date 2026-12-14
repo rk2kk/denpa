@@ -1,9 +1,10 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  renameSync,
   rmSync,
   utimesSync,
   writeFileSync,
@@ -23,11 +24,16 @@ config.dbPath = join(mkdtempSync(join(tmpdir(), "denpa-files-")), "denpa.db");
 config.historyRetention = 14 * 24 * 60 * 60 * 1000;
 
 const { orm } = await import("./db");
-const { cmMaterials, encodeJobs, recordings, reservations } =
+const { cmMaterials, deletedRecordings, encodeJobs, recordings, reservations } =
   await import("./schema");
 const { pruneHistory, reconcile, removeRecording } = await import("./files");
 const { subscribe } = await import("./events");
 const { encodedCandidates } = await import("./library");
+const {
+  libraryFile,
+  load: loadLibrary,
+  markerName,
+} = await import("./storage");
 
 const DAY = 24 * 60 * 60 * 1000;
 const now = Date.now();
@@ -37,6 +43,7 @@ function seed(): void {
   orm().delete(recordings).run();
   orm().delete(encodeJobs).run();
   orm().delete(cmMaterials).run();
+  orm().delete(deletedRecordings).run();
 
   /*
    * 「終わった予約」は取り消し・録り逃しか、録り始めたもの (started_at が入る)。
@@ -188,6 +195,101 @@ describe("古い履歴の片付け", () => {
     seed();
     pruneHistory();
     expect(pruneHistory()).toEqual({ reservations: 0, recordings: 0, jobs: 0 });
+  });
+
+  const tombstones = () =>
+    orm().select().from(deletedRecordings).orderBy(deletedRecordings.id).all();
+
+  test("録れた録画は、行を消す前に控えに写す。失敗した録画と録画中のものは写さない", () => {
+    seed();
+    orm()
+      .insert(recordings)
+      .values([
+        {
+          id: 4,
+          service_id: 1,
+          service_name: "でんぱテレビ",
+          name: "失敗して消した",
+          start_at: now - 30 * DAY,
+          end_at: now - 30 * DAY + DAY,
+          finished_at: now - 30 * DAY,
+          error: "チューナーが切れました",
+          deleted_at: now - 30 * DAY,
+          deleted_reason: "手動削除",
+          created_at: now,
+          updated_at: now,
+        },
+        {
+          id: 5,
+          service_id: 1,
+          service_name: "BSでんぱ",
+          name: "観て消した",
+          series: "観て消した",
+          description: "第 3 話",
+          extended: { あらすじ: "三話" },
+          series_episode: 3,
+          start_at: now - 20 * DAY,
+          end_at: now - 20 * DAY + 2 * DAY,
+          duration_ms: null,
+          finished_at: now - 20 * DAY,
+          watched_at: now - 19 * DAY,
+          deleted_at: now - 15 * DAY,
+          deleted_reason: "手動削除",
+          created_at: now,
+          updated_at: now,
+        },
+      ])
+      .run();
+    expect(pruneHistory().recordings).toBe(3);
+    expect(ids(recordings)).toEqual([2, 3]);
+    expect(tombstones()).toEqual([
+      {
+        id: 1,
+        service_name: "",
+        name: "古い削除済み",
+        series: "",
+        description: "",
+        extended: null,
+        series_episode: null,
+        start_at: now - 30 * DAY,
+        length_ms: 0,
+        watched_at: null,
+      },
+      {
+        id: 5,
+        service_name: "BSでんぱ",
+        name: "観て消した",
+        series: "観て消した",
+        description: "第 3 話",
+        extended: { あらすじ: "三話" },
+        series_episode: 3,
+        start_at: now - 20 * DAY,
+        // 測れていない行は番組の尺
+        length_ms: 2 * DAY,
+        watched_at: now - 19 * DAY,
+      },
+    ]);
+  });
+
+  test("控えは、放送か観終えた時刻のどちらか新しいほうから 400 日で消す", () => {
+    seed();
+    const tombstone = (
+      id: number,
+      start_at: number,
+      watched_at: number | null,
+    ) => ({ id, name: `控え${id}`, start_at, length_ms: 0, watched_at });
+    orm().delete(deletedRecordings).run();
+    orm()
+      .insert(deletedRecordings)
+      .values([
+        tombstone(101, now - 399 * DAY, null),
+        tombstone(102, now - 401 * DAY, null),
+        tombstone(103, now - 500 * DAY, now - 399 * DAY),
+        tombstone(104, now - 500 * DAY, now - 401 * DAY),
+      ])
+      .run();
+    pruneHistory();
+    expect(tombstones().map((row) => row.id)).toEqual([1, 101, 103]);
   });
 });
 
@@ -411,6 +513,17 @@ describe("実体との照合", () => {
     expect(reconcile().strays).toBe(1);
   });
 
+  test("エンコーダを測る素材 (RAW_DIR/.measure) は数えず、消さない", () => {
+    fresh();
+    const material = put(config.rawDir, ".measure/300.ts");
+    const cutting = put(config.rawDir, ".measure/600.ts.cutting");
+    const note = put(config.rawDir, ".measure/300.ts.json");
+
+    expect(reconcile().strays).toBe(0);
+    for (const path of [material, cutting, note])
+      expect(existsSync(path)).toBe(true);
+  });
+
   /** AV1 と H.264 の 2 つでエンコードした録画を 1 件入れる。返り値は {av1, h264} の実パス */
   function twoCodec(): { av1: string; h264: string } {
     const av1 = put(config.encodedDir, "二本立て/二本立て - 1.mkv");
@@ -574,6 +687,7 @@ describe("実体との照合", () => {
         alt: recordings.alt_path,
         deleted: recordings.deleted_at,
         error: recordings.error,
+        reason: recordings.deleted_reason,
       })
       .from(recordings)
       .where(eq(recordings.id, id))
@@ -639,7 +753,7 @@ describe("実体との照合", () => {
         library_path: null,
         alt_path: null,
         ts_path: null,
-        error: "保存先から消えていました",
+        deleted_reason: "保存先から消えていました",
       })
       .where(eq(recordings.id, 23))
       .run();
@@ -651,6 +765,7 @@ describe("実体との照合", () => {
       alt: h264,
       deleted: null,
       error: null,
+      reason: null,
     });
     expect(reconcile().restored).toBe(0);
   });
@@ -675,9 +790,189 @@ describe("実体との照合", () => {
       .from(recordings)
       .where(eq(recordings.id, 25))
       .get()!;
-    expect(removeRecording(row, "削除")).toBe(true);
+    expect(removeRecording(row, "削除")).toBeNull();
     expect(reconcile().restored).toBe(0);
     expect(rowOf(25).deleted).not.toBeNull();
+  });
+
+  /*
+   * **失敗した録画も照合を通る。** 途中まで録れた TS を再エンコードすると保存先に置かれ、外から消されれば削除済みになる。
+   * 失敗の理由は消しても戻しても残り、削除の理由だけが付いて外れる
+   */
+  test("失敗した録画は、削除済みにしても戻しても失敗の理由が残る", () => {
+    fresh();
+    const { av1, h264 } = placedRecording(26, ["av1", "h264"]);
+    orm()
+      .update(recordings)
+      .set({ error: "チューナーが切れました" })
+      .where(eq(recordings.id, 26))
+      .run();
+    const moved = join(dirname(config.encodedDir), "退けた26.mkv");
+    renameSync(av1, moved);
+    rmSync(h264);
+    expect(reconcile().removed).toBe(1);
+    expect(rowOf(26)).toMatchObject({
+      lib: null,
+      error: "チューナーが切れました",
+      reason: "保存先から消えていました",
+    });
+    // 消したときに空のフォルダも片付けているので、作り直して戻す
+    mkdirSync(dirname(av1), { recursive: true });
+    renameSync(moved, av1);
+    expect(reconcile().restored).toBe(1);
+    expect(rowOf(26)).toMatchObject({
+      lib: av1,
+      deleted: null,
+      error: "チューナーが切れました",
+      reason: null,
+    });
+  });
+
+  /*
+   * **保存先を選んでいる (`library.json` がある) ときは、照合がファイルを消さない。** HDD を丸ごと写した古い写しが
+   * 同じ場所に付いて目印ファイルで繋がったと判定されても、`RAW_DIR` に残した元の TS を消さないため
+   */
+  describe("保存先を選んでいるとき", () => {
+    const ID = "0123456789abcdef0123456789abcdef";
+    /** `library.json` を書いて読み直す。`marker` が真なら保存先に目印ファイルも置く */
+    function choose(
+      marker: boolean,
+      extra: Record<string, unknown> = {},
+    ): void {
+      writeFileSync(
+        libraryFile(),
+        JSON.stringify({ path: config.encodedDir, id: ID, ...extra }),
+      );
+      if (marker) writeFileSync(join(config.encodedDir, markerName(ID)), "");
+      loadLibrary("win32");
+    }
+    afterEach(() => {
+      rmSync(libraryFile(), { force: true });
+      loadLibrary("win32");
+    });
+
+    test("元の TS を残した録画は、列を空にして残す。TS は消さない", () => {
+      fresh();
+      placedRecording(31, ["av1"]);
+      const kept = placedRecording(32, []);
+      choose(true);
+      const result = reconcile();
+      expect(result).toMatchObject({ removed: 0, emptied: 1, skipped: false });
+      expect(rowOf(32)).toMatchObject({ lib: null, alt: null, deleted: null });
+      expect(existsSync(kept.ts)).toBe(true);
+    });
+
+    test("元の TS の無い録画は削除済みにし、写し戻せば戻す", () => {
+      fresh();
+      placedRecording(33, ["av1"]);
+      const gone = placedRecording(34, ["av1", "h264"]);
+      rmSync(gone.ts);
+      // 保存先の外へ移しておく (中に置くと、照合が元の動画の無い付属ファイルとして片付ける)
+      const moved = join(dirname(config.encodedDir), "退けた.mkv");
+      renameSync(gone.av1, moved);
+      rmSync(gone.h264);
+      choose(true);
+      expect(reconcile()).toMatchObject({ removed: 1, emptied: 0 });
+      expect(rowOf(34)).toMatchObject({
+        lib: null,
+        error: null,
+        reason: "保存先から消えていました",
+      });
+      expect(rowOf(34).deleted).not.toBeNull();
+      renameSync(moved, gone.av1);
+      expect(reconcile().restored).toBe(1);
+      expect(rowOf(34)).toMatchObject({
+        lib: gone.av1,
+        deleted: null,
+        error: null,
+        reason: null,
+      });
+    });
+
+    test("目印ファイルが無ければ、何もしない (戻す・片付けるも)", () => {
+      fresh();
+      placedRecording(35, ["av1"]);
+      const kept = placedRecording(36, []);
+      const leftover = put(config.encodedDir, "きえた.m2ts.chapters.txt");
+      choose(false);
+      expect(reconcile()).toMatchObject({
+        checked: 0,
+        skipped: true,
+        unreachable: true,
+        swept: 0,
+      });
+      expect(rowOf(36).lib).not.toBeNull();
+      expect(existsSync(kept.ts)).toBe(true);
+      expect(existsSync(leftover)).toBe(true);
+    });
+
+    test("移さずに切り替えたあと (`detach` がある間) は、目印ファイルがあっても何もしない", () => {
+      fresh();
+      placedRecording(37, []);
+      placedRecording(38, ["av1"]);
+      choose(true, { detach: "/old" });
+      expect(reconcile().skipped).toBe(true);
+      expect(rowOf(37).lib).not.toBeNull();
+    });
+
+    test("2 本以上ある録画が 1 本も見つからない回は、今までどおり行を書き換えない", () => {
+      fresh();
+      placedRecording(39, []);
+      placedRecording(40, []);
+      choose(true);
+      expect(reconcile()).toMatchObject({
+        unreachable: true,
+        skipped: false,
+        removed: 0,
+        emptied: 0,
+      });
+      expect(rowOf(39).lib).not.toBeNull();
+    });
+
+    test("Docker・Linux では library.json を読まず、今までどおり元の TS も消す", () => {
+      fresh();
+      placedRecording(41, ["av1"]);
+      const gone = placedRecording(42, []);
+      writeFileSync(
+        libraryFile(),
+        JSON.stringify({ path: config.encodedDir, id: ID }),
+      );
+      loadLibrary("linux");
+      expect(reconcile()).toMatchObject({ removed: 1, emptied: 0 });
+      expect(existsSync(gone.ts)).toBe(false);
+    });
+
+    test("繋がらない間は、保存先にファイルがある録画を消さない。元の TS だけの録画は消せる", () => {
+      fresh();
+      placedRecording(43, ["av1"]);
+      choose(false);
+      const row = (id: number) =>
+        orm().select().from(recordings).where(eq(recordings.id, id)).get()!;
+      expect(removeRecording(row(43), "手動削除")).toBe(
+        `保存先 (${config.encodedDir}) に繋がらないため、削除できません`,
+      );
+      expect(rowOf(43).deleted).toBeNull();
+      orm()
+        .update(recordings)
+        .set({ library_path: null, alt_path: null })
+        .where(eq(recordings.id, 43))
+        .run();
+      expect(removeRecording(row(43), "手動削除")).toBeNull();
+      expect(rowOf(43).deleted).not.toBeNull();
+    });
+
+    test("繋がっていれば、保存先にファイルがある録画も消せる", () => {
+      fresh();
+      const { av1 } = placedRecording(44, ["av1"]);
+      choose(true);
+      const row = orm()
+        .select()
+        .from(recordings)
+        .where(eq(recordings.id, 44))
+        .get()!;
+      expect(removeRecording(row, "手動削除")).toBeNull();
+      expect(existsSync(av1)).toBe(false);
+    });
   });
 });
 
@@ -710,7 +1005,7 @@ describe("人が消す", () => {
     const recording = insert(id, finishedAt);
     const events: string[] = [];
     const stop = subscribe((event) => events.push(event));
-    const removed = removeRecording(recording, "手動削除");
+    const removed = removeRecording(recording, "手動削除") === null;
     stop();
     return { removed, events };
   };
@@ -723,5 +1018,35 @@ describe("人が消す", () => {
   test("録り終えたものは消して、一覧の取り直しを通知する", () => {
     expect(remove(21, now)).toEqual({ removed: true, events: ["recordings"] });
     expect(deletedAt(21)).not.toBeNull();
+  });
+
+  test("削除の理由は deleted_reason に書き、失敗の理由 (error) には触らない", () => {
+    const reasons = (id: number) =>
+      orm()
+        .select({
+          error: recordings.error,
+          reason: recordings.deleted_reason,
+        })
+        .from(recordings)
+        .where(eq(recordings.id, id))
+        .get()!;
+    remove(22, now);
+    expect(reasons(22)).toEqual({ error: null, reason: "手動削除" });
+    const failed = insert(23, now);
+    orm()
+      .update(recordings)
+      .set({ error: "チューナーが切れました" })
+      .where(eq(recordings.id, 23))
+      .run();
+    expect(
+      removeRecording(
+        { ...failed, error: "チューナーが切れました" },
+        "手動削除",
+      ),
+    ).toBeNull();
+    expect(reasons(23)).toEqual({
+      error: "チューナーが切れました",
+      reason: "手動削除",
+    });
   });
 });

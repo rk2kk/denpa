@@ -40,7 +40,7 @@ internal object Server {
     private const val ENTRY = "app/server.js"
     private const val ENV_FILE = "denpa.env"
 
-    /** denpa.env が無いときに書く中身。Mac の install.sh と同じ既定 (ENCODE_CONCURRENCY は実機で決めるまで既定のまま) */
+    /** denpa.env が無いときに書く中身。Mac の install.sh と同じ既定 (エンコードの本数は測った値から決めるので書かない) */
     private val ENV_DEFAULT = """
         |# denpa 本体の環境変数 (docs/config.md)。アプリは無いときだけ作り、あとは触らない。
         |# 直したら、通知の「終了」のあとホーム画面の「denpa」で始め直す。置き場・ffmpeg・エージェントの宛先・ポートはアプリが決めるので、書いても効かない
@@ -104,7 +104,8 @@ internal object Server {
         "DENPA_VERSION" to denpaVersion(packageInfo(context).versionName),
         "DENPA_DB" to File(home, "data/denpa.db").path,
         "MEDIA_DIR" to File(home, "media").path,
-        // エージェントには MEDIA_DIR だけを渡す。元の TS とエンコード済みの置き場も MEDIA_DIR の下に固定し、本体とエージェントで食い違わないようにする
+        // エージェントには MEDIA_DIR だけを渡す。元の TS とエンコード済みの置き場も MEDIA_DIR の下に固定し、本体とエージェントで食い違わないようにする。
+        // ENCODED_DIR は最初の場所。設定の「保存先」で SD カードを選ぶと、本体は DENPA_DB の隣の library.json に書かれた場所を ENCODED_DIR より優先して使う (エージェントは library.json を読まない)
         "RAW_DIR" to File(home, "media/raw").path,
         "ENCODED_DIR" to File(home, "media/encoded").path,
         "MPEG2_DIR" to File(dir, "mpeg2").path,

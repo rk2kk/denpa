@@ -19,9 +19,19 @@ config.dbPath = join(mkdtempSync(join(tmpdir(), "denpa-rules-")), "denpa.db");
 
 const { now, orm } = await import("./db");
 const { placeServices } = await import("./fake-channels");
-const { shareKey } = await import("./agent-channels");
-const { applyRules, keepsReservation, previewSkips } = await import("./rules");
+const { paidAllowed } = await import("./contracts");
 const {
+  applyRules,
+  compile,
+  keepsReservation,
+  loadPlanState,
+  matchRules,
+  planRules,
+  RULE_RETRACT_GRACE,
+  upcomingPrograms,
+} = await import("./rules");
+const {
+  deletedRecordings,
   programs,
   recordedHistory,
   recordings,
@@ -30,11 +40,32 @@ const {
   services,
 } = await import("./schema");
 
+/**
+ * いまの DB のまま当て直したら、当たったのに受け持つルールが無い番組と理由 (`planRules` の `passed`)。
+ * 下見 (`rule-preview.ts`) も同じ答えを読む
+ */
+function passedNow() {
+  const at = now();
+  const rules = orm()
+    .select()
+    .from(ruleTable)
+    .where(eq(ruleTable.enabled, true))
+    .orderBy(ruleTable.id)
+    .all();
+  const hits = matchRules(
+    rules.map(compile),
+    upcomingPrograms(at),
+    paidAllowed(),
+  );
+  return planRules({ at, rules, hits, ...loadPlanState(at) }).passed;
+}
+
 const SERVICE = 3239123608;
 const HOUR = 60 * 60 * 1000;
 
 function clear(): void {
   orm().delete(recordings).run();
+  orm().delete(deletedRecordings).run();
   orm().delete(recordedHistory).run();
   orm().delete(reservationTable).run();
   orm().delete(programs).run();
@@ -375,29 +406,36 @@ describe("ルールを当て直す", () => {
   });
 
   /*
-   * 足したばかりのルールは他の予約を外せないので、範囲を絞れる。
-   * 実機ではルール 318 本 × これから放送される番組 25,608 件を回すことになる
+   * **ルールを足しても、ほかのルールの予約が外れることがある。** 足したルールが先に流れる同じ回に当たると、
+   * ほかのルールの再放送が同じ回の 2 回目になる。足したルールだけを当てていた頃は、次の番組表の取得まで
+   * 同じ回の予約が 2 本並んでいた
    */
-  test("ルールを 1 本だけ当てるときは、足すだけで消さない", () => {
+  test("足したルールが先の放送に当たると、ほかのルールの同じ回は外れる", () => {
     reset();
-    rule(1, "無職転生");
-    program(10, "無職転生Ⅲ #6");
-    program(11, "さよならララ #6");
+    const BS11 = 400211;
+    sub(BS11, "BS11", "BS09_0", "BS");
+    rule(1, "テストアニメ", true, 1, true);
+    orm()
+      .update(ruleTable)
+      .set({ service_ids: [SERVICE] })
+      .where(eq(ruleTable.id, 1))
+      .run();
+    program(10, "テストアニメ #5", 24 * HOUR);
+    on(BS11, 11, "テストアニメ #5");
     applyRules();
-
-    // 2 を足した。1 の予約には触らない (このとき 1 は当てにも行かない)
-    rule(2, "さよならララ");
-
-    expect(applyRules({ rule: 2 })).toEqual({
-      created: 1,
-      dropped: 0,
-      moved: 0,
-      repriced: 0,
-      claimed: 0,
-      returned: 0,
-    });
     expect(reservations()).toEqual([
       { program_id: 10, rule_id: 1, state: "scheduled" },
+    ]);
+
+    // BS11 だけのルールを足した。先に流れる BS11 の回を録り、MX の 2 回目は引っ込める
+    rule(2, "テストアニメ", true, 1, true);
+    orm()
+      .update(ruleTable)
+      .set({ service_ids: [BS11] })
+      .where(eq(ruleTable.id, 2))
+      .run();
+    expect(applyRules()).toMatchObject({ created: 1, dropped: 1 });
+    expect(reservations()).toEqual([
       { program_id: 11, rule_id: 2, state: "scheduled" },
     ]);
   });
@@ -705,6 +743,49 @@ describe("同じ回は最初の放送だけ録る", () => {
     expect(applyRules()).toMatchObject({ created: 0 });
   });
 
+  test("失敗してから消した回は録ってある回にせず、再放送を録る", () => {
+    withBs();
+    rule(1, "テストアニメ", true, 1, true);
+    orm()
+      .insert(recordings)
+      .values({
+        service_id: SERVICE,
+        service_name: "TOKYO MX1",
+        name: "[新]テストアニメ #1「はじまり」",
+        start_at: base - DAY,
+        end_at: base - DAY + HOUR,
+        finished_at: base - DAY + HOUR,
+        error: "チューナーが切れました",
+        deleted_at: base - HOUR,
+        deleted_reason: "手動削除",
+        created_at: now(),
+        updated_at: now(),
+      })
+      .run();
+    on(BS11, 11, "テストアニメ #1「はじまり」", DAY);
+
+    applyRules();
+    expect(reservations().map((r) => r.program_id)).toEqual([11]);
+  });
+
+  test("録れてから消した回は、行を消したあとも控えから録ってある回として見る", () => {
+    withBs();
+    rule(1, "テストアニメ", true, 1, true);
+    orm()
+      .insert(deletedRecordings)
+      .values({
+        id: 1,
+        service_name: "TOKYO MX1",
+        name: "[新]テストアニメ #1「はじまり」",
+        start_at: base - 20 * DAY,
+        length_ms: HOUR,
+      })
+      .run();
+    on(BS11, 11, "テストアニメ #1「はじまり」", DAY);
+
+    expect(applyRules()).toMatchObject({ created: 0 });
+  });
+
   test("タイトルに話数が無くても、録画の概要の話数で録った回を見つける", () => {
     withBs();
     rule(1, "薬屋のひとりごと", true, 1, true);
@@ -831,26 +912,8 @@ describe("同じ回は最初の放送だけ録る", () => {
     ]);
   });
 
-  /** 下見に渡す形式 (`countPreview` が引くのと同じ列) */
-  function hit(id: number, serviceId: number, type: string, channel: string) {
-    const row = orm().select().from(programs).where(eq(programs.id, id)).get()!;
-    // 下見が読む共有のキー (エージェントとそのチャンネルの組。`agent-channels.shareKey`)
-    const key = orm()
-      .select({ key: shareKey() })
-      .from(services)
-      .where(eq(services.id, serviceId))
-      .get()?.key;
-    expect(key).toContain(channel);
-    return {
-      ...row,
-      service_type: type,
-      service_channel: key!,
-      service_name: String(serviceId),
-    };
-  }
-
-  // 保存してあるルール (列を足す前の 0) を開いたとき。取り消し (0) と同じ時刻なので取り消しが勝つ
-  test("下見: 人が取り消した放送は最初の放送に選ばず、次の放送を録ると出す", () => {
+  // 列を足す前のルール (0) と取り消し (0)。同じ時刻なので取り消しが勝つ
+  test("人が取り消した放送は最初の放送に選ばず、次の放送を録る", () => {
     withBs();
     rule(1, "テストアニメ", true, 1, true);
     program(10, "テストアニメ #1");
@@ -867,45 +930,62 @@ describe("同じ回は最初の放送だけ録る", () => {
       [11, "scheduled"],
     ]);
 
-    const skips = previewSkips(
-      [hit(10, SERVICE, "GR", "T16"), hit(11, BS11, "BS", "BS09_0")],
-      now(),
-      { dedupe: true, skip_earlier: false },
-      { decided_at: 0 },
-    );
-    expect(skips.has(11)).toBe(false);
+    // 下見が読む答え (`planRules`) も同じ
+    const passed = passedNow();
+    expect(passed.get(10)).toEqual({ kind: "declined" });
+    expect(passed.has(11)).toBe(false);
   });
 
-  test("下見: 手動と、有効なルールの猶予の内の予約は引っ込めないので「録らない」を出さない", () => {
+  test("手動と、有効なルールの猶予の内の予約は引っ込めない", () => {
     const at = now();
-    const later = at + config.ruleRetractGrace + HOUR;
+    const later = at + RULE_RETRACT_GRACE + HOUR;
     const soon = at + 10 * 60 * 1000;
     const on = (rule: number) => rule === 1;
     expect(
-      keepsReservation({ manual: false, start_at: later, rule_id: 1 }, at, on),
+      keepsReservation(
+        { manual: false, start_at: later, rule_id: 1, retimed_at: null },
+        at,
+        on,
+      ),
     ).toBe(false);
     expect(
       keepsReservation(
-        { manual: true, start_at: later, rule_id: null },
+        { manual: true, start_at: later, rule_id: null, retimed_at: null },
         at,
         on,
       ),
     ).toBe(true);
     expect(
-      keepsReservation({ manual: false, start_at: soon, rule_id: 1 }, at, on),
+      keepsReservation(
+        { manual: false, start_at: soon, rule_id: 1, retimed_at: null },
+        at,
+        on,
+      ),
+    ).toBe(true);
+    // 録っている間に放送時刻が動いて移した予約は、猶予の外でも引っ込めない (`recorder.moveReservation`)
+    expect(
+      keepsReservation(
+        { manual: false, start_at: later, rule_id: 1, retimed_at: at },
+        at,
+        on,
+      ),
     ).toBe(true);
   });
 
-  test("下見: 止めた・消したルールの予約は、猶予の内でも引っ込める (`applyRules` と同じ)", () => {
+  test("止めた・消したルールの予約は、猶予の内でも引っ込める", () => {
     const at = now();
     const soon = at + 10 * 60 * 1000;
     const on = (rule: number) => rule === 1;
     expect(
-      keepsReservation({ manual: false, start_at: soon, rule_id: 2 }, at, on),
+      keepsReservation(
+        { manual: false, start_at: soon, rule_id: 2, retimed_at: null },
+        at,
+        on,
+      ),
     ).toBe(false);
     expect(
       keepsReservation(
-        { manual: false, start_at: soon, rule_id: null },
+        { manual: false, start_at: soon, rule_id: null, retimed_at: null },
         at,
         on,
       ),
@@ -934,17 +1014,8 @@ describe("同じ回は最初の放送だけ録る", () => {
         .run();
     }
 
-    /** 下見 (`rule-preview.ts`) が使う「録らない」。MX と tvk (と、あれば BS朝日) を渡す */
-    const preview = (withBs = false) =>
-      previewSkips(
-        [
-          hit(10, SERVICE, "GR", "T16"),
-          ...(withBs ? [hit(11, BS_ASAHI, "BS", "BS01_0")] : []),
-          hit(12, TVK, "GR", "T18"),
-        ],
-        now(),
-        { dedupe: true, skip_earlier: false },
-      );
+    /** 下見 (`rule-preview.ts`) も読む「録らない」(`planRules`) */
+    const preview = () => passedNow();
 
     test("BS朝日と同じ時刻に話数の無いまま流れる tvk は、MX の回とみて予約しない。下見も同じ", () => {
       setup();
@@ -955,7 +1026,7 @@ describe("同じ回は最初の放送だけ録る", () => {
 
       applyRules();
       expect(reservations().map((r) => r.program_id)).toEqual([10]);
-      expect(preview(true).get(12)?.kind).toBe("repeat");
+      expect(preview().get(12)?.kind).toBe("repeat");
     });
 
     test("番組表が更新されて tvk の概要に話数が入れば、当て直しで予約を引っ込める", () => {
@@ -1109,6 +1180,28 @@ describe("前の回は録らない", () => {
     expect(reservations().map((r) => r.program_id)).toEqual([13, 21]);
   });
 
+  test("行を消した録画も、控えが残っている間は前の回の相手にする", () => {
+    reset();
+    sub(400211, "BS11", "BS09_0", "BS");
+    rule(1, "テストアニメ", true, 1, false, true);
+    orm()
+      .insert(deletedRecordings)
+      .values({
+        id: 1,
+        service_name: "TOKYO MX1",
+        name: "テストアニメ #12",
+        series: "テストアニメ",
+        start_at: base - 90 * DAY,
+        length_ms: HOUR,
+      })
+      .run();
+    on(400211, 5, "テストアニメ #5");
+    program(13, "テストアニメ #13", DAY);
+
+    applyRules();
+    expect(reservations().map((r) => r.program_id)).toEqual([13]);
+  });
+
   test("録画の列が決め方を変える前の名前でも引く (枠の名前つき・回のタイトルつき・学んだ先頭)", () => {
     for (const series of [
       "アニメ　テストアニメ　回のタイトル",
@@ -1163,22 +1256,8 @@ describe("前の回は録らない", () => {
     program(1, "テストアニメ #1", DAY);
     applyRules();
 
-    const hit = (id: number) => ({
-      ...orm().select().from(programs).where(eq(programs.id, id)).get()!,
-      service_type: "GR",
-      service_channel: "T16",
-      service_name: "TOKYO MX1",
-    });
-    const skips = previewSkips([hit(4), hit(1)], now(), {
-      dedupe: false,
-      skip_earlier: true,
-    });
-    expect([...skips]).toEqual([[1, { kind: "earlier", number: 4 }]]);
-    expect(
-      previewSkips([hit(4), hit(1)], now(), {
-        dedupe: false,
-        skip_earlier: false,
-      }).size,
-    ).toBe(0);
+    expect([...passedNow()]).toEqual([[1, { kind: "earlier", number: 4 }]]);
+    rule(1, "テストアニメ", true, 1, false, false);
+    expect(passedNow().size).toBe(0);
   });
 });

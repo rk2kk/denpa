@@ -26,7 +26,7 @@ import {
   startRecording,
   stopRecording,
 } from "./recorder";
-import { plannedStartSql } from "./recording";
+import { dueSql } from "./recording";
 import {
   HELD_STATES,
   programs,
@@ -40,12 +40,10 @@ import {
   recordingHolds,
   recordingOf,
   recordingUse,
+  ROUTE_ASK_WAIT,
   type StreamUse,
   tunerSnapshot,
 } from "./tuner";
-
-/** 割り振りでカードを訊くときに答えを待つ上限 (ms。振り分けの `ROUTE_ASK_WAIT` と同じ) */
-const CARD_ASK_WAIT = 3_000;
 
 interface Candidate extends Reservation {
   type: string;
@@ -77,7 +75,7 @@ export async function tunerState(): Promise<{
   // 録画の選局はカードの契約で絞って振り分ける (`tuner.route` の手順 1)。割り振りも同じ順で受けられる所を絞る
   const narrow = await cardNarrower(
     [...new Set(tuners.map((t) => t.agent))],
-    CARD_ASK_WAIT,
+    ROUTE_ASK_WAIT,
   );
   const ids = tuners.flatMap((t) =>
     t.users.flatMap((u) => recordingOf(u.use) ?? []),
@@ -269,7 +267,7 @@ export const recheckContracts = oneAtATime(async () => {
 });
 
 /**
- * `schedulerTick` (既定 5 秒) ごとに呼ばれる本体。開始時刻に達した予約を録画に移し、終了時刻を過ぎた録画を止める。
+ * runtime.ts の `SCHEDULER_TICK` (5 秒) ごとに呼ばれる本体。開始時刻に達した予約を録画に移し、終了時刻を過ぎた録画を止める。
  * 録画の終わり方 (完了・失敗) は recorder.ts が書く。
  */
 export async function tick(): Promise<void> {
@@ -338,21 +336,7 @@ export async function tick(): Promise<void> {
    * **譲ったぶんがあれば、そちらを見る** (`record_from`)。チューナーの取り合いで
    * 冒頭を譲った予約は、番組の始まりに開始してもチューナーを使えない。相手がまだ使っている
    */
-  const due = orm()
-    .select()
-    .from(reservations)
-    .where(
-      and(
-        eq(reservations.state, "scheduled"),
-        isNull(reservations.started_at),
-        lte(plannedStartSql(), at),
-        gt(
-          sql`COALESCE(${reservations.record_to}, ${reservations.end_at})`,
-          at,
-        ),
-      ),
-    )
-    .all();
+  const due = orm().select().from(reservations).where(dueSql(at)).all();
   // 5 秒ごとには出力しない。**始めるものがあるときだけ**
   if (due.length > 0 && isDraining()) {
     console.log(

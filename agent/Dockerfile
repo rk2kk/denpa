@@ -3,8 +3,8 @@
 #
 # **Native AOT で実行ファイル 1 個** (外せないわけは Denpa.Agent.csproj)。
 #
-# denpa から見える API は agent/conformance.test.ts が押さえている
-# (本物を起動して HTTP で確かめる)。入れ替えはイメージのタグを変えるだけ。
+# denpa から見える API の主な振る舞いは agent/conformance.test.ts で確かめる
+# (本物を起動して HTTP で呼ぶ)。入れ替えはイメージのタグを変えるだけ。
 # ---------------------------------------------------------------------------
 # **arch ごとに、その arch のランナーで組む** (CI は amd64 を ubuntu-latest、arm64 を
 # ubuntu-24.04-arm で。QEMU は使わない)。Native AOT は組む機械と同じ arch の実行ファイルを
@@ -21,7 +21,7 @@
 # Native AOT はリンクした段の glibc に対してシンボルのバージョンを決めるので、Ubuntu の上でリンクすると
 # 実行イメージの glibc に無いバージョンを要求する実行ファイルができることがある。SDK はこの段から
 # 下の build 段へマウントして使う (SDK そのものは古い glibc 向けに組んであり、Debian 13 で動く)
-FROM mcr.microsoft.com/dotnet/sdk:11.0@sha256:df45bb838cf806ad4436aac1bf2246187824dd6b87c7c6d08b35238a33a57112 AS sdk
+FROM mcr.microsoft.com/dotnet/sdk:11.0@sha256:6a14ece77c00a311b43289dd63ba7ae5aec70242374648fb9c32e629a1434f7d AS sdk
 
 # **リンクする段は実行イメージと同じ Debian 13 (trixie)。** 実行イメージの Debian を上げるときは、ここも一緒に上げる
 FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS build
@@ -76,8 +76,6 @@ RUN bash /src/asicen/build.sh /opt/asicen-userland --firmware
 # エージェントが要るのはこれで全部。実行ファイルが直に繋ぐのは libc と libm だけで、libssl は .NET が読む。
 # ASICEN の子プロセス (/opt/asicen-userland/denpa-asicen) は libstdc++ と libgcc_s も繋ぐ (土台にある)。
 # エージェントのポート (AGENT_PORT) は denpa と証明書で確かめ合う HTTPS なので、libssl を常に使う (AgentTls.cs)。
-# CARD_URL を https で指したときも .NET の HttpClient が libssl を読み、
-# 相手の証明書は ca-certificates で確かめる。
 # 子プロセスは ASICEN の機材の denpa-asicen と、適合テストの偽の選局 (`FAKE_TUNE`。`setsid sh -c`。ホストで組んだ
 # 実行ファイルで回すのでイメージには要らない)。時刻はどこも UTC で扱うので TZ も渡さない。
 #
@@ -85,7 +83,7 @@ RUN bash /src/asicen/build.sh /opt/asicen-userland --firmware
 # B25 も自分で復号し (B25.cs)、カードリーダーとも自分で通信する (Ccid.cs / It930xCard.cs / Zd1j.cs / Dt295NativeCard.cs)。
 #
 # **`latest` (root で動く) を使う。`nonroot` にはしない。** USB と DVB のデバイスを開くので、今までどおり root で動かす
-FROM gcr.io/distroless/cc-debian13:latest@sha256:e8343d4a7da8bb210df0c3ea29de38bbadbba6c773bed0cd8bde506fca3a5c44 AS runtime
+FROM gcr.io/distroless/cc-debian13:latest@sha256:d3060f1f46d2e4b2e11b5dfc1244df4402ec9f3e3cc2ecca5eae6bd1ee76890a AS runtime
 
 # **実行イメージの glibc で実行ファイルを読み込めることを、組むときに確かめる。**
 # 実行ファイルが要求する GLIBC のバージョンが土台に無ければ、ローダーがここで止めてビルドが落ちる
@@ -99,6 +97,9 @@ RUN ["/usr/local/bin/denpa-agent", "--version"]
 RUN ["/usr/local/bin/denpa-agent", "--asicen-check"]
 
 FROM runtime
+# 上の runtime 段の説明のとおり root で動かすので、Trivy の DS-0002 (root で動く) は無視する
+# trivy:ignore:DS-0002
+USER root
 
 COPY --from=loaded /opt/asicen-userland /opt/asicen-userland
 

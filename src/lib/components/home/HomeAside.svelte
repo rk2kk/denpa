@@ -8,7 +8,7 @@
    * この形では操作の 1 行 (`TimelineBar`) は出さず、一覧はいちばん上から始まる。上から
    *
    * 1. カレンダー … 月の升目。行のある日を押すとその日の見出しへ。日ごとに並べているときだけ (`HomeCalendar`)
-   * 2. 状態 … エンコード・空き (どちらも無ければ出さない)。次の録画は「いま」の行に出す
+   * 2. 状態 … 保存先 (繋がらないときだけ)・エンコード・空き (どれも無ければ出さない)。次の録画は「いま」の行に出す
    * 3. 絞り込み … すべて・録画中・未視聴 (件数付き)。続けて競合・失敗・録り逃し・CM の判定を、件数があるものだけ注意の色とアイコンで
    * 4. 表示 … まとめて表示・新しい順で表示・完了した予約も表示・削除済みも表示 (スイッチ)、ファイルと照合 (→)。いちばん下
    *
@@ -29,6 +29,7 @@
     setFilter,
     counts,
     capacity,
+    storage,
     encoding,
     calendar,
     ...view
@@ -54,9 +55,9 @@
     <HomeCalendar {...calendar} />
   {/if}
 
-  {#if encoding.length > 0 || capacity !== null}
+  {#if encoding.length > 0 || capacity !== null || storage !== null}
     <h2 class="side-label">状態</h2>
-    <HomeState {encoding} {capacity} where="side" />
+    <HomeState {encoding} {capacity} {storage} where="side" />
   {/if}
 
   <h2 class="side-label">絞り込み</h2>

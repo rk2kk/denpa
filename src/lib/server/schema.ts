@@ -16,6 +16,7 @@ import {
 } from "drizzle-orm/sqlite-core";
 
 import type { Audio } from "../arib";
+import { HW_CODECS } from "../hw";
 import {
   type ChannelType,
   DIGITAL_TV,
@@ -222,7 +223,7 @@ const DIGITAL_AUDIO = 2;
  * データ放送の局のサービス種別 (ARIB STD-B10 のデータ/ワンセグ)。データ放送だけの局 (NHKデータ1) と、
  * 部分受信の局 (ワンセグ。tvkワンセグ1) のどちらもこの種別。映像が無く、音声も無いことがある
  */
-const DIGITAL_DATA = 0xc0;
+export const DIGITAL_DATA = 0xc0;
 
 /** **取り込むサービス種別** (`importedService`)。テレビ・ラジオ・データ放送。エンジニアリング (0xA4) などは取り込まない */
 export const IMPORTED_SERVICE_TYPES: ReadonlySet<number> = new Set([
@@ -301,13 +302,17 @@ export const services = sqliteTable("services", {
     .notNull()
     .default(sql`1`),
   /**
-   * 世帯で隠した局か (設定の「チャンネル」の「非表示」。`epg.setHidden`)。**番組表・ライブ・検索・テレビのアプリの局の一覧に出さない**
-   * (`epg.shownServices`)。局を名指ししていないルールも当てない (`rules.missOf` の `hidden`)。録画・予約・局を名指ししたルールはそのまま。
-   * 取り込み (`epg.syncServices`) は書かないので、スキャンし直しても隠したまま
+   * 人が隠した (true)・出した (false) 局か (設定の「チャンネル」の「非表示」と「再表示」。`epg.setHidden`)。まだ選んでいなければ null。
+   * **画面に出すかはこの列だけでは決めない** (`hiddenService`。選んでいない局は Gガイドの局だけを隠す)。
+   * 取り込み (`epg.syncServices`) は書かないので、スキャンし直しても選んだまま
    */
-  hidden: flag("hidden")
-    .notNull()
-    .default(sql`0`),
+  hidden: flag("hidden"),
+  /**
+   * Gガイドの局か。データ放送の局 (`service_type` 192) の PMT に Gガイドの data_component_id (0x000A) があれば true
+   * (`epg.markGGuide`。番組表を取得するときに PMT を読む)。まだ PMT を読んでいなければ null。
+   * **一度 true になったら false で上書きしない** (Gガイドの ES が一時的に PMT から外れても、隠した局を出し直さない)
+   */
+  gguide: flag("gguide"),
   /** 最後に取り込みで見かけた時刻。見かけない時間が長い局の番組表と予約を片付けるのに使う (`epg.forgetMissing`) */
   updated_at: integer("updated_at").notNull(),
   /**
@@ -317,6 +322,26 @@ export const services = sqliteTable("services", {
    */
   epg_at: integer("epg_at"),
 });
+
+/**
+ * **局を隠しているか** (SQL の式。0/1)。番組表・ライブ・検索・テレビのアプリの局の一覧に出さない (`epg.shownServices`)。
+ * 局を名指ししていないルールも当てない (`rules.missOf` の `hidden`)。録画・予約・局を名指ししたルールはそのまま。
+ *
+ * 人が選んだ局 (`services.hidden` が null でない) はそのとおりにする。選んでいない局は、Gガイドの局 (`services.gguide`) だけを隠す。
+ * Gガイドの局が流すのは独自の形式の番組表で、denpa は読まない ([data.md](../../../docs/data.md))。
+ * 画面に出すかを決める式はここにしか置かない。`alias()` した表を渡してよい
+ */
+export function hiddenService(
+  s: {
+    hidden: AnySQLiteColumn;
+    service_type: AnySQLiteColumn;
+    gguide: AnySQLiteColumn;
+  } = services,
+) {
+  return sql<boolean>`coalesce(${s.hidden}, ${s.service_type} = ${DIGITAL_DATA} AND ${s.gguide} = 1, 0)`.mapWith(
+    (value) => value === 1 || value === true,
+  );
+}
 
 /**
  * チャンネルを受信できたか。**番組表の取得のついでに確かめる** (`reception.ts`)。
@@ -635,8 +660,16 @@ export const reservations = sqliteTable(
     state: text("state", { enum: RESERVATION_STATES })
       .notNull()
       .default("scheduled"),
-    /** 録り始めた時刻。NULL なら**まだ始めていない**。二重に録り始めないための鍵でもある (scheduler.tick) */
+    /**
+     * 録り始めた時刻。NULL なら**まだ始めていない**。二重に録り始めないための鍵でもある (scheduler.tick)。
+     * 録っている間に放送時刻が後ろへ動き、録画をやめて予約を移したときも NULL に戻す (`recorder.moveReservation`)
+     */
     started_at: integer("started_at"),
+    /**
+     * **録っている間に放送時刻が後ろへ動き、録画をやめて予約を移した時刻** (`recorder.moveReservation`)。
+     * 移すのは 1 予約に 1 回だけで、入っていれば次は終わりだけ延ばす (`retime.retimeAction`)
+     */
+    retimed_at: integer("retimed_at"),
     /**
      * **誰が取り消したか。** 人が押した取り消し (`user`) は、それより前に保存した
      * ルールがその放送に予約を立てない印になる (`rules.ts` の `canceledBroadcasts`。後勝ち)。局が選局
@@ -717,6 +750,14 @@ export const recordings = sqliteTable(
     imported_ts: text("imported_ts"),
     ts_size: integer("ts_size").notNull().default(0),
     /**
+     * **エンコードしない録画と映像の無い録画を、保存先に置くのを待っている** (`recorder.placeRecorded`)。録り終えたとき、
+     * 非同期のコピーを始める前に立て、置き終えたら下ろす。保存先に繋がらない間は元の TS を `RAW_DIR` に残したまま待ち、
+     * 5 分ごとの確認 (`recorder.placePending`) が置き直す。コピーの途中で落ちたときも同じ
+     */
+    place_pending: flag("place_pending")
+      .notNull()
+      .default(sql`0`),
+    /**
      * エンコードしたもの (再生で主に使う)。いくつものコーデックでエンコードしたときは、
      * **AV1 → H.265 → H.264 の先頭** (小さいので既定の再生に向く。`#lib/hw.ts` の `HW_CODECS`)
      */
@@ -734,7 +775,8 @@ export const recordings = sqliteTable(
     /** 録り終えた時刻。NULL なら**まだチューナーを使っている**。「録画中かどうか」を文字列で持たないための、ただ一つの事実 */
     finished_at: integer("finished_at"),
     /**
-     * 録画そのものが失敗した理由。消したときは削除の理由も入る。
+     * 録画そのものが失敗した理由。**消しても書き換えない** (削除の理由は `deleted_reason`)。
+     * 入っていない録画が「録れた」録画 ({@link recordedRecording})。
      * **エンコードの失敗はここに書かない** (encode_jobs.error が持っている)
      */
     error: text("error"),
@@ -758,8 +800,10 @@ export const recordings = sqliteTable(
     duration_ms: integer("duration_ms"),
     /** エンコードしたもののコマ数 (30/60。本編の映像から測ったもの)。未エンコード・fps 記録前の古い行は NULL */
     fps: integer("fps"),
-    /** 消した時刻 (denpa から、または外から)。行は履歴として残す */
+    /** 消した時刻 (denpa から、または外から)。行は 14 日残し、消すときに録れた録画は控え (`deleted_recordings`) に写す */
     deleted_at: integer("deleted_at"),
+    /** 消したときの理由 (「手動削除」「端末から削除」「保存先から消えていました」)。`deleted_at` と一緒に立て、一緒に下ろす */
+    deleted_reason: text("deleted_reason"),
     created_at: integer("created_at").notNull(),
     updated_at: integer("updated_at").notNull(),
     /**
@@ -835,6 +879,52 @@ export const recordings = sqliteTable(
   ],
 );
 
+/**
+ * **録れた録画** (録画中も入る)。ルールの「録ってある回」と「denpa の 1 年」の数が使う。
+ * 消したかどうかは見ない (観て消した回をまた録らない)。失敗した録画は、消したあとも入らない。
+ * `rule-list.ts` の生 SQL は同じ条件を `v.error IS NULL` で書いている
+ */
+export function recordedRecording() {
+  return sql`${recordings.error} IS NULL`;
+}
+
+/**
+ * 録画の録れた長さ (ms)。測った長さ (`duration_ms`) が無い古い行は番組の尺。0 未満にしない。
+ * 「denpa の 1 年」の長さと、消した録画の控え (`deletedRecordings.length_ms`) が使う
+ */
+export function recordedLength() {
+  return sql<number>`max(coalesce(${recordings.duration_ms}, ${recordings.end_at} - ${recordings.start_at}), 0)`;
+}
+
+/**
+ * **消した録画の控え**。消した録画の行は 14 日で消す (`files.pruneHistory`) が、ルールの「録ってある回」(30 日) と
+ * 「denpa の 1 年」の数はそれより長く要るので、行を消すときに録れた録画だけをここに写す。
+ * 持つのは回を読む列 (`episode.episodeOf`) と年の数に要る列だけ。
+ * 写すのは行を消すときだけなので、同じ録画が `recordings` と両方に出ることはない。
+ * 放送か観終えた時刻のどちらか新しいほうから 400 日で消す (`files.TOMBSTONE_RETENTION`)
+ */
+export const deletedRecordings = sqliteTable(
+  "deleted_recordings",
+  {
+    /** 元の録画の id (`recordings` は AUTOINCREMENT なので使い回されない) */
+    id: integer("id").primaryKey(),
+    service_name: text("service_name").notNull().default(""),
+    name: text("name").notNull(),
+    series: text("series").notNull().default(""),
+    description: text("description").notNull().default(""),
+    extended: json("extended", record),
+    series_episode: integer("series_episode"),
+    start_at: integer("start_at").notNull(),
+    /** 録れた長さ (ms。{@link recordedLength}) */
+    length_ms: integer("length_ms").notNull(),
+    watched_at: integer("watched_at"),
+  },
+  (t) => [
+    index("deleted_recordings_start").on(t.start_at),
+    index("deleted_recordings_series").on(t.series),
+  ],
+);
+
 /** **CM 検出の材料の控え** (録画 1 本に 1 行)。中身と使いみちは `cm-material.ts` */
 export const cmMaterials = sqliteTable("cm_materials", {
   recording_id: integer("recording_id")
@@ -870,12 +960,7 @@ export const captionLines = sqliteTable(
 );
 
 /** 録画ごとの、字幕を読んだ結果。`done` は読めた、`missing` は字幕が無い、`failed` は読めなかった、`waiting` はファイルが置き場に無かった */
-export const CAPTION_INDEX_STATES = [
-  "done",
-  "missing",
-  "failed",
-  "waiting",
-] as const;
+const CAPTION_INDEX_STATES = ["done", "missing", "failed", "waiting"] as const;
 
 /**
  * **録画ごとに、字幕のインデックスをどこまで作ったか** (`caption-index.ts`)。後から埋める仕事の進み具合はこの表だけで、メモリには持たない。
@@ -940,7 +1025,7 @@ export const encodeJobs = sqliteTable(
     /** 残り時間の見込み (ms)。ffmpeg の speed から出す。分からない間は NULL */
     eta_ms: integer("eta_ms"),
     log: text("log").notNull().default(""),
-    /** ジョブを取り出した回数 (`encoder.pump`)。1 回の実行の中で ffmpeg を起動し直したぶんは数えない (`config.encodeMaxAttempts`) */
+    /** ジョブを取り出した回数 (`encoder.pump`)。1 回の実行の中で ffmpeg を起動し直したぶんは数えない (encoder.ts の `ENCODE_MAX_ATTEMPTS`) */
     attempts: integer("attempts").notNull().default(0),
     error: text("error"),
     created_at: integer("created_at").notNull(),
@@ -951,6 +1036,85 @@ export const encodeJobs = sqliteTable(
     index("encode_jobs_state").on(t.state, t.id),
     // 録画一覧は 1 行ごとに「この録画の最新のジョブ」を 2 回引く (状態と失敗の理由)
     index("encode_jobs_recording").on(t.recording_id, t.id),
+  ],
+);
+
+/**
+ * 測ったものの用途。`record` は録画の引数、`live` はライブの引数で 1 本ずつ測ったもの (x264 と GPU は段 0、ソフトウェアの AV1・H.265 は段 0〜3)、
+ * `parallel` はライブの段 0 の引数で並べられる本数を測ったもの (`encode-measure.ts`)
+ */
+const MEASURE_PURPOSES = ["record", "live", "parallel"] as const;
+
+/**
+ * **エンコーダを測った結果** (`encode-measure.ts`)。設定ではなく機械の状態なので、設定の表とは分ける。
+ * 1 行は「機材の組み合わせ × 用途 × エンコーダ × コーデック × 段 × 素材の位置」の 1 回ぶん。
+ * 機材の組み合わせが変わったら新しい行を作り、前の組み合わせの行は測り終えるまで残す (`measure-read.rigKey`)
+ */
+export const encodeMeasurements = sqliteTable(
+  "encode_measurements",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    /** 機材の組み合わせ (CPU・GPU とドライバ・ffmpeg のバージョン・エンコードの引数) の SHA-256 の先頭 (`measure-read.rigKey`) */
+    rig: text("rig").notNull(),
+    purpose: text("purpose", { enum: MEASURE_PURPOSES }).notNull(),
+    /** `software` か、GPU のデバイスの path (`hwenc.HwDevice.path`) */
+    encoder: text("encoder").notNull(),
+    /** `software` か、GPU でエンコードする方式 (`#lib/hw.ts` の `HwKind`) */
+    kind: text("kind").notNull(),
+    /**
+     * デバイスの作り手とドライバの名前 (`measure-read.deviceIdentity`)。ソフトウェアは空。ただしライブのソフトウェアの AV1・H.265 は
+     * CPU の型番と使えるコアの数 (`measure-store.cpuIdentity`)。前の組み合わせの行を、CPU が同じときだけ引き継ぐ (`measuredRows`)
+     */
+    identity: text("identity").notNull().default(""),
+    codec: text("codec", { enum: HW_CODECS }).notNull(),
+    /** 素材の位置 (録画の先頭からの秒。300・600)。並べられる本数の行は 300 の素材で測る */
+    point: integer("point").notNull(),
+    /** ライブの段 (`#lib/rungs.ts`。0 は今の段 0)。ライブのソフトウェアの AV1・H.265 だけが段 1〜3 の行を持つ */
+    rung: integer("rung").notNull().default(0),
+    /** 素材の長さ ÷ かかった時間 (`-benchmark` の rtime)。1 以上なら実時間に間に合う。並べた行は、いちばん遅い 1 本。録画の行は終わったジョブの値を混ぜる (`measure-store.noteJobSpeed`) */
+    speed: real("speed"),
+    /** (utime + stime) ÷ rtime。1 本が使うコアの数 */
+    cores: real("cores"),
+    /**
+     * 1 秒の素材に使う CPU 秒 ((utime + stime) ÷ 素材の長さ)。測ったときに置き、終わった録画のエンコードの値を混ぜる
+     * (`measure-store.noteJobSpeed`)。`cores` は本数の上限に使うので混ぜず、こちらに分けて持つ。速さ (`speed`) も同じく混ぜる
+     */
+    cpu_seconds: real("cpu_seconds"),
+    /** `-benchmark` の maxrss (バイト)。並べた行は 1 本目のもの */
+    maxrss: integer("maxrss"),
+    /** 映像だけのバイト数 (`-an`)。並べた行は持たない */
+    bytes: integer("bytes"),
+    /** 元の映像と比べた XPSNR (輝度だけ。dB) */
+    xpsnr: real("xpsnr"),
+    /** ffmpeg を起こしてから最初の出力が来るまで (ms)。ライブの行だけ */
+    latency_ms: integer("latency_ms"),
+    /** 並べられる本数 (並べた行だけ。0 は 1 本も実時間に間に合わない) */
+    parallel: integer("parallel"),
+    /** ほかのエンコード・変換と並んで測った (速さと CPU が混んでいたときの値) */
+    busy: integer("busy", { mode: "boolean" })
+      .notNull()
+      .default(sql`0`),
+    /** 測るのに失敗した理由。失敗した行は 1 日あけて測り直す */
+    error: text("error"),
+    /**
+     * 間に合わないと分かった行 (ライブのソフトウェアの AV1・H.265)。時間で止めた行 (値は持たない) と、最後まで終わったが
+     * 速さが 1.25 未満の行 (値も持つ)、ffmpeg にエンコーダが無い行。失敗ではないので測り直さない (`measure-read.dueTasks`)
+     */
+    unfit: integer("unfit", { mode: "boolean" })
+      .notNull()
+      .default(sql`0`),
+    measured_at: integer("measured_at").notNull(),
+  },
+  (t) => [
+    uniqueIndex("encode_measurements_key").on(
+      t.rig,
+      t.purpose,
+      t.encoder,
+      t.kind,
+      t.codec,
+      t.rung,
+      t.point,
+    ),
   ],
 );
 
@@ -1117,7 +1281,7 @@ export const deviceCodes = sqliteTable(
 
 /**
  * **実況のコメントの中継 (denpa-hub) のトークン** (`jikkyo-hub.ts`。行は多くて 1 つ、`id` はいつも 1)。
- * 世帯の設定 (連携の「実況」) で初めてコメントを取るときに hub から受け取る。hub が知らないと言ったら (401) 取り直して置き換える。
+ * 世帯の設定 (連携の「実況」) で初めてコメントを取るときに hub から受け取る。hub がトークンを受け付けなかったら (401) 取り直して置き換える。
  * 書いた人の ID (`author`) もこのトークンから作るので、替えると hub と NX-Jikkyo での書いた人の ID も替わる
  */
 export const jikkyoLink = sqliteTable("jikkyo_link", {

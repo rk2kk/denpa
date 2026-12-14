@@ -23,7 +23,9 @@ import {
   liveRealtime,
   liveRungCodec,
   parsePlayable,
-  type rungCodec,
+  playableOr,
+  type RungChoice,
+  uhdRealtime,
 } from "./live";
 import { settings } from "./settings";
 
@@ -32,7 +34,7 @@ interface ViewingOptions {
   /** 開いた名前が家の中か */
   indoor: boolean;
   /**
-   * ライブでその場でエンコードできるコーデック (`live.liveRealtime`。AV1 → H.265 → H.264 の順)。画面はこの先頭から
+   * ライブでその場でエンコードできるコーデック (`live.liveRealtime`。GPU に載るものが先で、それぞれの中は AV1 → H.265 → H.264 の順)。画面はこの先頭から
    * 端末で再生できるものを 1 つだけメニューに並べる (`#lib/live-choice.ts` の `shownCodec`)
    */
   liveCodecs: LiveCodec[];
@@ -42,23 +44,34 @@ interface ViewingOptions {
    */
   hidden: LiveCodec[];
   /**
-   * ライブで H.265 を出せるか。**ライブのエンコーダが GPU のときだけ** (`liveCodecs` に H.265 があるか)。出せなければ「自動」で選ばない
+   * ライブで H.265 を出せるか (`liveCodecs` に H.265 があるか。GPU に載るか、ソフトウェアの x265 で段 0 を流せるとき)。
+   * 出せなければ「自動」で選ばない
    */
   hevc: boolean;
+  /**
+   * 4K の局でその場でエンコードできるコーデック (`live.uhdRealtime`。GPU に載る AV1・H.264 と、ソフトウェアの H.264)。
+   * 4K の局の画面は `liveCodecs` の代わりにこれを使う (4K の局はソフトウェアの AV1 を使わず、H.265 にはエンコードしない)
+   */
+  uhdCodecs: LiveCodec[];
+  /** テレビのアプリの 4K の局のメニューから外すもの (`hiddenCodecs(uhdCodecs)`) */
+  uhdHidden: LiveCodec[];
 }
 
 /**
- * リクエストの URL (`event.url`。名前は `Host` か `HOST_HEADER` から) で決める。`live` はテストで差し替えるときだけ渡す
+ * リクエストの URL (`event.url`。名前は `Host` か `HOST_HEADER` から) で決める。`live`・`uhd` はテストで差し替えるときだけ渡す
  */
 export function viewingOptions(
   url: URL,
   live: LiveCodec[] = liveRealtime(),
+  uhd: LiveCodec[] = uhdRealtime(),
 ): ViewingOptions {
   return {
     indoor: indoorOf(url),
     liveCodecs: live,
     hidden: hiddenCodecs(live),
     hevc: live.includes("hevc"),
+    uhdCodecs: uhd,
+    uhdHidden: hiddenCodecs(uhd),
   };
 }
 
@@ -76,7 +89,7 @@ export function indoorOf(url: URL): boolean {
 
 /**
  * `?playable=` (`,` 区切り。`raw` / `av1` / `hevc` / `h264`) を読む。**省けば H.264 だけ** (どの端末でも再生できる)。
- * 知らない値は捨て、重なりはまとめる。並びの順は使わない。何も残らなければ null (呼ぶ側が 406 にする)
+ * 決まっていない値は捨て、重なりはまとめる。並びの順は使わない。何も残らなければ null (呼ぶ側が 406 にする)
  */
 export function parseFormats(value: string | null): LiveFormat[] | null {
   if (value === null) return ["h264"];
@@ -95,14 +108,15 @@ type AutoScene = "live" | "chase";
 
 /**
  * **`codec=auto` で流す形式。** 段 0 は `autoCodec` (家の中なら MPEG-2 → H.264 → AV1 → H.265、外なら AV1 → H.265 → H.264) で、
- * 端末が再生できて (`formats`)、その場面で出せる最初のもの。エンコードする形式は、その場でエンコードできる並び (`live`。`live.liveRealtime`) にあるものを先に選び、
- * どれも再生できなければほかの形式も選ぶ (`autoCodec`)。H.265 はライブで、エンコーダが GPU のときだけ。
+ * 端末が再生できて (`formats`)、その場面で出せる最初のもの。エンコードする形式は、その場でエンコードできる並び (`live`。`live.liveRealtime`) にあるものを先に選び
+ * (外では `live` の順。GPU に載るものが先)、
+ * どれも再生できなければほかの形式も選ぶ (`autoCodec`)。H.265 はライブで、その場でエンコードできるとき (`live` にあるとき) だけ。
  * 段を下げるなら、今までどおり `rungCodec` (`raw` は並びから外す)。選べなければ null。
  *
  * **4K の局 (`broadcast` が `hevc`。TLV と、TS で送る局) は、放送のままが HEVC の詰め替え** (`#lib/live-choice.ts` の `BroadcastCodec`)。家の中は HEVC → H.264 → AV1、
  * 外は AV1 → H.264。`hevc` は「放送の HEVC (2160p・10 ビット・HLG) を再生できる」の意味で、GPU は要らない。`raw` (MPEG-2 の TS を読める) は候補にしない。
- * 段を下げるときは H.265 を外して選ぶ (`live.liveRungCodec`)。
- * `live` と `pick` はテストで差し替えるときだけ渡す
+ * 段を下げるときは H.265 を外して選ぶ (`live.liveRungCodec`)。4K の局の段 0 は、4K の局の並び (`live.uhdRealtime`) から選ぶ。
+ * `shared` は同じ段のセッションがもう動いているか (`live.RungChoice`)。`live` と `pick` はテストで差し替えるときだけ渡す
  */
 export function autoFormat(o: {
   scene: AutoScene;
@@ -111,7 +125,8 @@ export function autoFormat(o: {
   rung: Rung;
   broadcast?: BroadcastCodec;
   live?: readonly LiveCodec[];
-  pick?: Parameters<typeof rungCodec>[2];
+  pick?: RungChoice["pick"];
+  shared?: RungChoice["shared"];
 }): LiveFormat | null {
   const uhd = o.broadcast === "hevc";
   if (o.rung !== 0) {
@@ -120,11 +135,15 @@ export function autoFormat(o: {
         format !== "raw" && !(uhd && format === "hevc"),
     );
     // `rungCodec` は何も合わなければ H.264 を返す。端末が H.264 を再生できないと言っていれば選ばない
-    const codec = liveRungCodec(codecs, o.broadcast ?? "mpeg2", o.pick);
+    const codec = liveRungCodec(codecs, o.broadcast ?? "mpeg2", {
+      rung: o.rung,
+      ...(o.pick === undefined ? {} : { pick: o.pick }),
+      ...(o.shared === undefined ? {} : { shared: o.shared }),
+    });
     return codecs.includes(codec) ? codec : null;
   }
   const has = (format: LiveFormat) => o.formats.includes(format);
-  const live = o.live ?? liveRealtime();
+  const live = o.live ?? (uhd ? uhdRealtime() : liveRealtime());
   return autoCodec({
     indoor: o.indoor,
     rawOk: !uhd && has("raw"),
@@ -142,13 +161,14 @@ export function autoFormat(o: {
  * **HTTP の `live`・`chase` が流す形式と段** (`?codec=`・`?rung=`・`?playable=`)。音声だけ (`?audio=only`) は呼ぶ側が先に見る。
  *
  * - `codec=auto` … `autoFormat`。選べなければ null (呼ぶ側が 406「再生できる形式がありません」にする)
- * - `codec=h264` (省いたとき・知らない値も) / `av1` / `raw`、ライブなら `hevc` も … そのまま。H.265 を出せなければ H.264 にする
+ * - `codec=h264` (省いたとき・ほかの値も) / `av1` / `raw`、ライブなら `hevc` も … そのまま。H.265 を出せなければ H.264 にする
  *   (応答ヘッダで分かる。WebSocket の `tune` と同じ)。段を下げるならコーデックは `rungCodec` が `?playable=` から選ぶ
  * - `raw` は段を下げない
  * - 4K の局 (`broadcast` が `hevc`) の `hevc` は放送の HEVC の詰め替えで、GPU は要らない。`raw` は元の TS か、1 局に絞った TLV。
  *   追っかけでも同じ (4K の局の録画 `.mmts` を読む)
  *
- * `hevc`・`live`・`pick` はテストで差し替えるときだけ渡す
+ * `shared` は、その段とコーデックのセッションがもう動いているか (HTTP のライブ。`live.liveShared`)。段を下げるとき、共有すれば
+ * 何も使わないので、残りが無くても選ぶ。`hevc`・`live`・`pick` はテストで差し替えるときだけ渡す
  */
 export function askedFormat(
   url: URL,
@@ -156,9 +176,10 @@ export function askedFormat(
   test: {
     hevc?: boolean;
     live?: readonly LiveCodec[];
-    pick?: Parameters<typeof rungCodec>[2];
+    pick?: RungChoice["pick"];
   } = {},
   broadcast: BroadcastCodec = "mpeg2",
+  shared?: (codec: LiveCodec, rung: Rung) => boolean,
 ): { codec: LiveFormat; rung: Rung } | null {
   const query = url.searchParams;
   const asked = query.get("codec");
@@ -173,6 +194,7 @@ export function askedFormat(
       rung,
       broadcast,
       ...test,
+      ...(shared === undefined ? {} : { shared: (c) => shared(c, rung) }),
     });
     return codec === null ? null : { codec, rung: codec === "raw" ? 0 : rung };
   }
@@ -185,15 +207,20 @@ export function askedFormat(
         : "h264";
   if (plain === "raw") return { codec: "raw", rung: 0 };
   const rung = parseRung(query.get("rung"));
+  // 省かれた `?playable=` は null のまま渡す (ソフトウェアの H.265 を選ばない。`live.softwareFor`)
+  const stated = parsePlayable(query.get("playable"));
   return {
     codec:
       rung === 0
         ? plain
-        : liveRungCodec(
-            parsePlayable(query.get("playable"), plain),
-            broadcast,
-            test.pick,
-          ),
+        : liveRungCodec(playableOr(stated, plain), broadcast, {
+            rung,
+            stated,
+            ...(test.pick === undefined ? {} : { pick: test.pick }),
+            ...(shared === undefined
+              ? {}
+              : { shared: (c: LiveCodec) => shared(c, rung) }),
+          }),
     rung,
   };
 }
@@ -252,8 +279,9 @@ export function readKept(
 
 /**
  * **開いたときに先回りする形式** (`live.warm`)。選んだものがあればそれ、自動なら `autoCodec` を、
- * 端末が何でも受け取れるとみて、その場でエンコードできるもの (`live`) から決める。家の中なら MPEG-2、外なら AV1 で、
- * GPU で AV1 をエンコードできなければ H.265 か H.264 になる。外れたら画面は自分で決めた形式で
+ * 端末が何でも受け取れるとみて、その場でエンコードできるもの (`live`) から決める。家の中なら MPEG-2、外なら `live` の先頭
+ * (GPU に載るものが先。どれも GPU に載らなければ AV1 → H.265 → H.264)。ソフトウェアの AV1・H.265 になるときは CPU を取らないよう、
+ * 先回りは H.264 にする (`live.liveCodec`)。外れたら画面は自分で決めた形式で
  * リクエストし、先回りしたものはそのリクエストがチューナーを使えた時点で閉じる (`live.ts` の `dropWarm`)。
  * 4K の局 (`broadcast` が `hevc`) の放送のままは HEVC の詰め替え (家の中の自動も)。4K の局では H.265 にエンコードしないので、
  * 選んでいた H.265 は自動として扱う (画面の `keptChoice` と同じ)
@@ -262,7 +290,9 @@ export function warmFormat(
   choice: LiveChoice,
   indoor: boolean,
   broadcast: BroadcastCodec = "mpeg2",
-  live: readonly LiveCodec[] = liveRealtime(),
+  live: readonly LiveCodec[] = broadcast === "hevc"
+    ? uhdRealtime()
+    : liveRealtime(),
 ): LiveFormat {
   if (choice === "raw") return broadcastFormat(broadcast);
   if (choice !== "auto" && !(broadcast === "hevc" && choice === "hevc"))
@@ -310,6 +340,8 @@ export function liveStart(
   kept: Kept,
   indoor: boolean,
   live: readonly LiveCodec[] = liveRealtime(),
+  /** 4K の局でその場でエンコードできるコーデック (`ViewingOptions.uhdCodecs`)。4K の局で開くときは `live` の代わりに使う */
+  uhd: readonly LiveCodec[] = uhdRealtime(),
 ): LiveStart | null {
   const named = channels.find((channel) => channel.id === asked);
   const saved =
@@ -324,7 +356,12 @@ export function liveStart(
   const target = named ?? saved ?? channels[0];
   if (target === undefined) return null;
   const broadcast = target.broadcast ?? "mpeg2";
-  const format = warmFormat(kept.choice, indoor, broadcast, live);
+  const format = warmFormat(
+    kept.choice,
+    indoor,
+    broadcast,
+    broadcast === "hevc" ? uhd : live,
+  );
   return {
     channelType: target.type,
     channel: target.channel,

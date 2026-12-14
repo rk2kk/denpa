@@ -9,14 +9,21 @@
   import Toasts, { errorNotice } from "#lib/components/Toasts.svelte";
   import {
     CODEC_LABEL,
+    HW_AUTO,
     HW_EVERY,
     HW_SOFTWARE,
-    type HwAllow,
-    hwChoice,
+    type HwChoice,
     hwUsable,
+    manualChoice,
   } from "#lib/hw.js";
+  import { liveUpdates } from "#lib/live-updates.svelte.js";
+
+  import Storage from "./Storage.svelte";
 
   let { data, form } = $props();
+
+  /** 保存先を移す処理が進んだ・止まった・繋がらなくなったら読み直す (`server/storage-move.ts`・`server/storage-watch.ts`) */
+  liveUpdates(["storage"]);
 
   /**
    * 押した結果。**その場で保存した結果はここに出さない**。変えた欄の近く (節の見出しの横。`SaveNote`) に出す
@@ -41,11 +48,12 @@
 
   /**
    * 映像コーデックの行。並びは HW_CODECS と同じ (AV1 → H.265 → H.264)。
-   * **H.265 は GPU でだけエンコードする**ので、H.265 をエンコードできる GPU があるときだけ行を出す (`gpuOnly`)
+   * **録画の H.265 は GPU でだけエンコードする**ので、H.265 をエンコードできる GPU があるときだけ行を出す (`gpuOnly`)。
+   * ライブはソフトウェアの x265 でも流せるが、手で選ぶ欄は GPU があるときだけ (ソフトウェアのライブは「詳しく」に出す)
    */
   const CODECS = [
     { codec: "av1", label: "AV1 (小さい・遅い)", gpuOnly: false },
-    { codec: "hevc", label: "H.265 (GPU だけ)", gpuOnly: true },
+    { codec: "hevc", label: "H.265 (録画は GPU だけ)", gpuOnly: true },
     { codec: "h264", label: "H.264 (古いテレビ向け・大きい)", gpuOnly: false },
   ] as const;
 
@@ -85,12 +93,13 @@
       >
         <!--
           **コーデックごとに、エンコーダ (ソフトウェア・GPU) を横に置く。録画とライブで別々に選ぶ** (列の見出し「録画」「ライブ」)。
-          選べるのは、そのコーデックを GPU でエンコードできるデバイスがあるときだけ。持ち方はデバイス × 方式 × コーデックのまま
-          (`chooseHw`。録画は `hwAllow`、ライブは `liveHwAllow`)。追っかけと録画のその場の変換もライブの列を使う。チェックを外したコーデックもライブは使うので、
+          選べるのは、そのコーデックを GPU でエンコードできるデバイスがあるときだけ。先頭は「自動 (<自動で選んだもの>)」で、測った結果で選ぶ
+          (`server/encode-choice.ts`)。持ち方はコーデックごとの選択 (録画は `hwChoice`、ライブは `liveHwChoice`。自動は書かない)。追っかけと録画のその場の変換もライブの列を使う。チェックを外したコーデックもライブは使うので、
           選ぶ欄はチェックと関係なく出しておく。
-          **H.265 は GPU でだけエンコードする**ので、行ごと GPU を確かめてから出し、エンコーダに
+          **録画の H.265 は GPU でだけエンコードする**ので、行ごと GPU を確かめてから出し、録画のエンコーダに
           「ソフトウェア」を置かない (録画で外すならチェックを外す)。ライブの列は「ソフトウェア」の代わりに「使わない」を置く。
-          選ぶとライブで H.265 を出さない (`live.liveHevc`)。行を出したときだけ `codecsShown` を送る。
+          選ぶとライブで H.265 を出さない (GPU も、ソフトウェアの x265 も。`live.liveHevc`・`live.softwareFits`)。
+          GPU が無いときのソフトウェアの x265 のライブは、手で選ばずに測った結果で決める (「詳しく」に出す)。行を出したときだけ `codecsShown` を送る。
           確かめている最中や GPU が無いときに保存しても、H.265 のチェックは前のまま (saveEncoding)
         -->
         {#snippet codecRow(
@@ -116,10 +125,17 @@
                 prefix: string,
                 caption: string,
                 testid: string,
-                allow: HwAllow,
+                stored: HwChoice,
                 off: string | null,
+                auto: string | undefined,
               )}
-                {@const choice = hwChoice(allow, hw.devices, codec)}
+                <!-- 見えなくなったデバイスを選んでいたら、自動として見せる (`manualChoice`) -->
+                {@const choice = manualChoice(
+                  stored,
+                  hw.devices,
+                  codec,
+                  off !== null,
+                )}
                 {#if usable.length > 0}
                   <label class="encoder-field">
                     <span class="encoder-caption">{caption}</span>
@@ -129,6 +145,9 @@
                       aria-label={`${CODEC_LABEL[codec]} の${caption}のエンコーダ`}
                       data-testid={testid}
                     >
+                      <option value={HW_AUTO} selected={choice === null}
+                        >自動{auto === undefined ? "" : ` (${auto})`}</option
+                      >
                       <!-- `off` はソフトウェアの欄の名前 (GPU だけのコーデックの録画は置かない。ライブは「使わない」) -->
                       {#if off !== null}
                         <option
@@ -136,12 +155,10 @@
                           selected={choice === HW_SOFTWARE}>{off}</option
                         >
                       {/if}
-                      <!-- ソフトウェアの欄を置かないときに、どの GPU の印も外れていれば (前の設定) 先頭の GPU を選んで見せる -->
-                      {#each usable as device, i (device.path)}
+                      {#each usable as device (device.path)}
                         <option
                           value={device.path}
-                          selected={choice === device.path ||
-                            (off === null && choice === HW_SOFTWARE && i === 0)}
+                          selected={choice === device.path}
                           >{device.label}</option
                         >
                       {/each}
@@ -163,15 +180,17 @@
                 "hw",
                 "録画",
                 `hw-${codec}`,
-                recording.hwAllow,
+                recording.hwChoice,
                 gpuOnly ? null : "ソフトウェア",
+                hw.choice.record[codec],
               )}
               {@render encoder(
                 "liveHw",
                 "ライブ",
                 `live-hw-${codec}`,
-                recording.liveHwAllow,
+                recording.liveHwChoice,
                 gpuOnly ? "使わない" : "ソフトウェア",
+                hw.choice.live[codec],
               )}
             {/await}
           </div>
@@ -218,6 +237,33 @@
                   class="text-button"
                   data-testid="hw-probe">再確認</button
                 >
+                <!-- エンコーダを測り直す。押したあとは、測っているか何を待っているかを出す (`server/encode-measure.ts`) -->
+                {#if hw.measure.measuring}
+                  <span class="hint" data-testid="encode-measure-status"
+                    >測っています…</span
+                  >
+                {:else}
+                  <button
+                    type="submit"
+                    form="measure-encoders"
+                    class="text-button"
+                    data-testid="encode-measure">再測定</button
+                  >
+                  {#if hw.measure.waiting === "conversion" && hw.measure.software}
+                    <span class="hint" data-testid="encode-measure-status"
+                      >ライブの変換が終わってから、ソフトウェアの AV1・H.265
+                      を測ります</span
+                    >
+                  {:else if hw.measure.waiting === "conversion"}
+                    <span class="hint" data-testid="encode-measure-status"
+                      >ライブの変換が終わってから測ります</span
+                    >
+                  {:else if hw.measure.waiting === "encode"}
+                    <span class="hint" data-testid="encode-measure-status"
+                      >録画のエンコードが終わってから測ります</span
+                    >
+                  {/if}
+                {/if}
                 {#snippet more()}
                   <p>
                     使える GPU は Intel・AMD (VA-API)・NVIDIA (NVENC)・Rockchip
@@ -225,12 +271,17 @@
                     Intel (QSV)・AMD (AMF)・NVIDIA (NVENC)、Mac では Apple
                     (VideoToolbox)、Android
                     のアプリでは端末のハードウェアのエンコーダ (MediaCodec)
-                    です。見つかれば自動で使います。
+                    です。
                   </p>
                   <p>
-                    GPU →
-                    ソフトウェアの順に試し、失敗したら次の方法でやり直します
-                    (H.265 はソフトウェアでエンコードしません)。
+                    「自動」では、録画は同じ画質のうちいちばん小さくなるエンコーダを選び、録画に追いつかないときだけ速いものに替えます。
+                    ライブは実時間に間に合う
+                    GPU、無ければソフトウェアです。ソフトウェアの AV1・H.265
+                    は、実時間の 1.25 倍で間に合う画質 (1080p〜360p)
+                    までライブに使います。どれも、録った録画から切り出した 2
+                    か所 (1 分ずつ)
+                    の映像で測った結果で決めます。失敗したら次の方法でやり直します
+                    (録画の H.265 はソフトウェアでエンコードしません)。
                   </p>
                   <p>
                     エンコーダは録画とライブで別々に選べます。追っかけと、録画を別の形式で観るときの変換もライブのエンコーダを使います
@@ -249,8 +300,71 @@
                       <span class="mono">{device.label}</span>: {device.summary}
                     </p>
                   {/each}
+                  {#snippet table(
+                    title: string,
+                    rows: (typeof hw.choice.detail)[number]["rows"],
+                    testid: string,
+                  )}
+                    <div class="table-wrap" data-testid={testid}>
+                      <table>
+                        <caption>{title}</caption>
+                        <thead>
+                          <tr>
+                            <th>エンコーダ</th>
+                            <th>大きさ</th>
+                            <th>画質・遅れ</th>
+                            <th>速さ</th>
+                            <th class="wide">メモ</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {#each rows as row (row.label)}
+                            <tr>
+                              <td>{row.label}</td>
+                              <td>{row.size}</td>
+                              <td>{row.quality}</td>
+                              <td>{row.speed}</td>
+                              <td class="wide">{row.note}</td>
+                            </tr>
+                          {/each}
+                        </tbody>
+                      </table>
+                    </div>
+                  {/snippet}
+                  <!-- 候補ごとの測った値 (`encode-choice.choiceView`)。大きさは選んだものとの比、画質は目標 (ソフトウェア) との差 -->
+                  {#each hw.choice.detail as part (part.codec)}
+                    {@render table(
+                      `${CODEC_LABEL[part.codec]} (録画)`,
+                      part.rows,
+                      `encode-detail-${part.codec}`,
+                    )}
+                  {/each}
+                  {#each hw.choice.liveDetail as part (part.codec)}
+                    {@render table(
+                      `${CODEC_LABEL[part.codec]} (ライブ)`,
+                      part.rows,
+                      `live-detail-${part.codec}`,
+                    )}
+                  {/each}
                 {/snippet}
               </Lead>
+              <!-- 同時に動かす本数 (`server/transcode.ts` の `concurrencyView`)。測った値から出し、絞っていれば理由を続ける -->
+              <Lead>
+                <span data-testid="encode-concurrency">{hw.concurrency}</span>
+                {#snippet more()}
+                  <p>
+                    録画のエンコードは CPU
+                    のコアの数と使えるメモリから、その場の変換
+                    (録画を別の形式で再生する・追っかけ再生・画質を下げたライブ)
+                    は並べて測った本数から決めます。埋まっているときにリクエストされた再生は断り、エンコード済みの動画か元の
+                    TS での再生を勧めます。
+                  </p>
+                {/snippet}
+              </Lead>
+              <!-- 選び方の注意 (画質の目標に届かない・追いつかない・測れなかった・測るのを待っている) -->
+              {#each hw.choice.notes as note (note)}
+                <Lead><span data-testid="encode-note">{note}</span></Lead>
+              {/each}
             {/await}
           </div>
           {#if recording.codecs.length === 0}
@@ -273,7 +387,7 @@
           {/if}
           {#if recording.codecs.includes("hevc")}
             <Lead>
-              H.265 は GPU でだけエンコードします
+              録画の H.265 は GPU でだけエンコードします
               {#snippet more()}
                 <p>
                   GPU でエンコードできないときは H.265
@@ -281,45 +395,16 @@
                   だけを選んでいたらエンコードは失敗し、元の TS が残ります。
                 </p>
                 <p>
-                  ライブは、ライブのエンコーダが GPU のときだけ H.265
-                  でも流します。追っかけは H.265 では流しません。
+                  ライブは、ライブのエンコーダが GPU のときと、ソフトウェアの
+                  x265 で間に合うと測ったときに H.265
+                  でも流します。ソフトウェアの H.265 は、AV1
+                  を再生できない端末にだけ送ります。追っかけは H.265
+                  では流しません。
                 </p>
               {/snippet}
             </Lead>
           {/if}
         </fieldset>
-        <!--
-          その場で変換する本数の上限 (`server/transcode.ts`)。既定が GPU の有無で変わるので、
-          エンコーダのすぐ下に置く
-        -->
-        <div class="field">
-          <span class="field-label">同時に変換する本数</span>
-          <select
-            name="transcodeLimit"
-            class="narrow"
-            aria-label="同時に変換する本数"
-          >
-            <option value="" selected={recording.transcodeLimit === null}>
-              自動 ({data.transcode.auto} 本)
-            </option>
-            {#each data.transcode.choices as n (n)}
-              <option
-                value={String(n)}
-                selected={recording.transcodeLimit === n}>{n} 本</option
-              >
-            {/each}
-          </select>
-          <Lead>
-            録画を別の形式で再生するときと、追っかけ再生で使います。ライブは数えません
-            {#snippet more()}
-              <p>
-                自動では GPU が無ければ 2 本、あれば 4
-                本です。埋まっているときにリクエストされた再生は断り、
-                エンコード済みの動画か元の TS での再生を勧めます。
-              </p>
-            {/snippet}
-          </Lead>
-        </div>
         <div class="field">
           <span class="field-label">元の TS</span>
           <CheckRow
@@ -338,9 +423,20 @@
         use:submitting={keepValues}
         hidden
       ></form>
+      <!-- 「再測定」が送るフォーム -->
+      <form
+        id="measure-encoders"
+        method="POST"
+        action="?/measure"
+        use:submitting={keepValues}
+        hidden
+      ></form>
     </section>
   </div>
 </div>
+
+<!-- 保存先 (録画を置く場所)。選び方・移し方・外れたときは Storage.svelte -->
+<div id="storage" data-part><Storage storage={data.storage} /></div>
 
 <!--
   視聴 (世帯の設定)。ライブの「自動」が家の中とみる名前 (`#lib/host.ts` の `indoorHost`)。
@@ -377,10 +473,11 @@
             {#snippet more()}
               <p>
                 家の中では放送のまま (MPEG-2)
-                で流すと、サーバがエンコードせずに済み、画質も放送のままです。外からは
-                AV1・H.265・H.264
-                の順に、サーバがその場でエンコードできて端末で再生できるものを選びます
-                (AV1 と H.265 はライブのエンコーダが GPU のときだけ)。
+                で流すと、サーバがエンコードせずに済み、画質も放送のままです。外からは、サーバがその場でエンコードできて端末で再生できるものを、GPU
+                でエンコードできるものから先に選びます。GPU
+                でもソフトウェアでも、AV1・H.265・H.264 の順です。ソフトウェアの
+                AV1 と H.265 は、間に合うと測ったときだけ選びます。サーバの CPU
+                に空きが無ければ H.264 で流します。
               </p>
               <p>
                 家の中かは、開いたアドレスの名前で決めます。192.168.x.x

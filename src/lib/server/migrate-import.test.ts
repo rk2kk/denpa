@@ -35,7 +35,7 @@ import {
  * - 途中で止まっても「ファイルの無い行」を残さない。DB が途中で失敗するところは SQLite のトリガで
  *   RAISE させて作る (本物の取り込みをそのまま動かすため、試験用の差し替えの仕組みは持たない)
  *
- * 設定は環境変数ではなく設定そのものを書き換える (files.test.ts と同じ理由)。
+ * 設定は環境変数ではなく設定そのものを書き換える (`config` は読み込んだときに 1 度だけ環境変数を読むため)。
  */
 const root = mkdtempSync(join(tmpdir(), "denpa-migrate-"));
 const { config } = await import("./config");
@@ -186,7 +186,7 @@ describe("取り込み (v3)", () => {
     expect(second.library_path).toBeNull();
     expect(second.ts_path!.startsWith(config.rawDir)).toBe(true);
     expect(content(second.ts_path)).toEqual(videoContent(21, SIZE_2));
-    // denpa の知らない局は EPGStation の名前を写す
+    // denpa に無い局は EPGStation の名前を写す
     expect(second.service_name).toBe("どこかのテレビ");
     expect(second.service_id).toBe(0);
 

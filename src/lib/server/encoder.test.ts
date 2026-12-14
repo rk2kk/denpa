@@ -38,6 +38,7 @@ import {
   programSpan,
   readInputPos,
   rereadArgs,
+  squareSize,
 } from "./encoder";
 import { hwBitrate, type HwWay } from "./hwenc";
 import { remuxMmts } from "./mmts";
@@ -142,10 +143,23 @@ describe("トラックの名前", () => {
     expect(picked).toContain("0:a:0");
     expect(picked).toContain("0:a:2");
     expect(picked).not.toContain("0:a:1");
+  });
 
-    expect(
-      buildArgs("/in.m2ts", "/out.mkv", 1, null, "av1", { audioStreams: [] }),
-    ).toContain("0:a");
+  /** 先頭の探りの範囲で中身のある音声が 1 本も無い (#3618)。中身の無い音声を map すると ffmpeg が書き出さずに溜め続ける */
+  test("使う音声が空なら音声を map しない", () => {
+    // 2 はデュアルモノ (`arib.DUAL_MONO`)
+    for (const type of [1, 2]) {
+      const args = buildArgs("/in.m2ts", "/out.mkv", type, null, "av1", {
+        audioStreams: [],
+        audioTitles: ["主音声"],
+      });
+      expect(args.some((arg) => arg.startsWith("0:a"))).toBe(false);
+      expect(args).not.toContain("-filter_complex");
+      expect(args).not.toContain("-c:a");
+      expect(args).not.toContain("-disposition:a:0");
+      expect(args).not.toContain("-metadata:s:a:0");
+      expect(args).toContain("0:v?");
+    }
   });
 
   /** 字幕には「字幕」と日本語の名前 */
@@ -967,24 +981,21 @@ describe("encodeAttempts (1 回の実行の中で ffmpeg を起こす順)", () =
     return ways;
   };
 
-  test("どの方式も「素のまま → 先頭を少し捨てて」の 2 回だけ。最後にソフトウェア", () => {
-    for (const codec of ["av1", "h264", "hevc"] as const) {
-      const attempts = encodeAttempts(codec, [A, B, R]);
-      for (const seeks of perWay(attempts).values())
-        expect(seeks).toEqual([null, config.encodeRetrySeek]);
-    }
-    expect([...perWay(encodeAttempts("av1", [A, B, R])).keys()]).toEqual([
+  test("どの方式も「素のまま → 先頭を少し捨てて」の 2 回だけ。並びは渡した順 (undefined はソフトウェア)", () => {
+    const attempts = encodeAttempts([undefined, A, B, R]);
+    for (const seeks of perWay(attempts).values())
+      expect(seeks).toEqual([null, config.encodeRetrySeek]);
+    expect([...perWay(attempts).keys()]).toEqual([
+      "software",
       A.device,
       B.device,
       R.device,
-      "software",
     ]);
   });
 
-  test("H.265 はソフトウェアに倒さない。GPU が無ければ 1 回も起こさない", () => {
-    expect([...perWay(encodeAttempts("hevc", [A])).keys()]).toEqual([A.device]);
-    expect(encodeAttempts("hevc", [])).toEqual([]);
-    expect(encodeAttempts("h264", [])).toHaveLength(2);
+  test("方式が無ければ 1 回も起こさない", () => {
+    expect(encodeAttempts([])).toEqual([]);
+    expect(encodeAttempts([undefined])).toHaveLength(2);
   });
 });
 
@@ -1091,3 +1102,27 @@ test.skipIf(ffmpeg === null || ffprobeBin === null)(
   },
   120_000,
 );
+
+describe("squareSize", () => {
+  test.each([
+    [
+      "地上波の HD (1440x1080・SAR 4:3)",
+      1440,
+      1080,
+      4 / 3,
+      { width: 1920, height: 1080 },
+    ],
+    ["もともと正方形 (1920x1080)", 1920, 1080, 1, undefined],
+    [
+      "SD の横長 (720x480・SAR 32:27)",
+      720,
+      480,
+      32 / 27,
+      { width: 854, height: 480 },
+    ],
+    ["大きさを読めない", Number.NaN, 1080, 4 / 3, undefined],
+    ["直しても同じ幅", 1920, 1080, 1.0001, undefined],
+  ])("%s", (_name, width, height, sar, expected) => {
+    expect(squareSize({ width, height, sar })).toEqual(expected);
+  });
+});

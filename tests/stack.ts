@@ -4,6 +4,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { type BrowserContext, test as base } from "@playwright/test";
 
 import { fakeAgentUrl } from "../src/lib/server/fake-agent";
+import type { TimingName } from "../src/lib/server/test-timing";
 
 /**
  * ワーカーごとに 1 式ずつ、denpa と偽チューナーエージェント / 偽通知先を立てる。
@@ -34,11 +35,26 @@ const BOOT_POLL = 200;
 /** 立ち上がりを訊く 1 回ぶんの上限。返事の来ない接続に捕まったまま BOOT_TIMEOUT を使い切らないように */
 const BOOT_ASK = 5_000;
 
+/**
+ * denpa の定期処理と番組表を読む待ち時間を差し替える (`DENPA_TEST_TIMING`。src/lib/server/test-timing.ts)。
+ * 定期処理は止め、テストからボタンや API で明示的に走らせる (タイミング依存を避ける)
+ */
+const TEST_TIMING = {
+  RECONCILE_INTERVAL: 86_400_000,
+  EPG_COLLECT_INTERVAL: 86_400_000,
+  CHANNEL_SYNC_INTERVAL: 86_400_000,
+  // 1 チャンネル読むのに待つ上限。偽エージェントは開いた直後に全部流す
+  EPG_CHANNEL_TIMEOUT: 10_000,
+  // 偽の放送にはほかの中継の番組表が無い。初回の全局読みで待たない
+  EPG_SWEEP_SETTLE: 500,
+  SCHEDULER_TICK: 500,
+} satisfies Partial<Record<TimingName, number>>;
+
 export interface Stack {
   /** このワーカーの作業領域 */
   root: string;
   appUrl: string;
-  /** 偽エージェントの平文のポート。テストが `/__control/...` を叩く */
+  /** 偽エージェントの平文のポート。テストが `/__control/...` を呼ぶ */
   agentUrl: string;
   /** denpa が繋ぐ偽エージェントの宛先 (TLS。`TUNER_AGENT_URL`) */
   tunerAgentUrl: string;
@@ -146,7 +162,7 @@ async function waitFor(
   /*
    * **最後に何が返ったかを持っておく。** 待ち受けているのに応答しないとき、断られたのか
    * (ECONNREFUSED)、返事が来ないのか (時間切れ)、ok でない状態が返ったのかで、原因が違う。
-   * 1 回ずつ上限を切る — 返事の来ない接続を 1 つ待ち続けると、BOOT_TIMEOUT を丸ごと使ってしまう
+   * 1 回ずつ上限を切る。返事の来ない接続を 1 つ待ち続けると、BOOT_TIMEOUT を丸ごと使ってしまう
    */
   let last = "まだ一度も訊いていません";
   while (Date.now() < until) {
@@ -240,7 +256,7 @@ export async function boot(
       DENPA_VERSION: "v1.0.0",
       // 尺は tests/fake/services.ts で局ごとに決めている
       FAKE_SLOTS: "30",
-      // スクランブル解除はパスだけ受け取って直接ファイルを触る。
+      // スクランブルの復号はパスだけ受け取って直接ファイルを触る。
       // 本物でも denpa とエージェントの両方に同じ置き場を見せている
       RAW_DIR: stack.rawDir,
     });
@@ -280,12 +296,12 @@ export async function boot(
       ENCODED_DIR: stack.encodedDir,
       IMPORT_DIRS: stack.importDir,
       FFMPEG: "./tests/fake/ffmpeg.sh",
-      // 選局もスクランブル解除もスキャンも、窓口はここ 1 つ
+      // 選局もスクランブルの復号もスキャンも、窓口はここ 1 つ
       TUNER_AGENT_URL: stack.tunerAgentUrl,
       /*
        * ディスクの残す量 (既定 20GB) を 0 にする。CI の作業機は空きが 10GB を切ることがあり、
        * EPGStation の引き継ぎが「空きが足りません」で録画の前に止まる (13-migrate)。
-       * 残量の見張りは e2e では見ていない
+       * 残量の確認は e2e では試していない
        */
       DISK_LOW_THRESHOLD: "0",
       FAKE_FFMPEG_FAIL_FILE: stack.failFile,
@@ -312,21 +328,14 @@ export async function boot(
       DENPA_GITHUB_API: stack.webhookUrl,
       // ニコニコとの連携は偽の denpa-hub が中継する
       DENPA_HUB: stack.hubUrl,
-      UPDATE_CHECK_INTERVAL: "1000",
-      // 定期処理は止め、テストからボタン/API で明示的に走らせる(タイミング依存を避ける)
-      RECONCILE_INTERVAL: "86400000",
-      EPG_COLLECT_INTERVAL: "86400000",
-      CHANNEL_SYNC_INTERVAL: "86400000",
-      // 1 チャンネル読むのに待つ上限。偽エージェントは開いた直後に全部流す
-      EPG_CHANNEL_TIMEOUT: "10000",
-      // 偽の放送にはほかの中継の番組表が無い。初回の全局読みで待たない
-      EPG_SWEEP_SETTLE: "500",
-      SCHEDULER_TICK: "500",
+      DENPA_TEST_TIMING: JSON.stringify({
+        ...TEST_TIMING,
+        UPDATE_CHECK_INTERVAL: 1000,
+      }),
       START_MARGIN: "0",
       END_MARGIN: "500",
       // 録画が終わるまで待たれるとテストが終わらない
       SHUTDOWN_WAIT: "0",
-      ENCODE_CONCURRENCY: "2",
       // ローカルからの接続は信頼するネットワークとして素通しにする。
       // 認証の手段の無い構成 (全部断る) は 14-serve が別のインスタンスで確かめる
       TRUSTED_NETWORKS: "127.0.0.1",
@@ -464,7 +473,7 @@ export async function bootClosed(
 ): Promise<{ appUrl: string; shutdown: () => Promise<void> }> {
   /*
    * 範囲の +3 (内側は +4)。**+7 にしていた頃は、ワーカー番号 1 で 4190 になり、毎回立ち上がりを
-   * 待ちきれずに落ちていた** — 4190 (ManageSieve) は fetch の仕様の「bad port」で、Node の fetch は
+   * 待ちきれずに落ちていた。** 4190 (ManageSieve) は fetch の仕様の「bad port」で、Node の fetch は
    * 繋ぎにも行かずに断る (`fetch failed`、cause は `bad port`)。denpa は待ち受けているのに
    * 2 分待って落ち、別のワーカーでやり直すと通るので、揺れに見えていた (31-device・14-serve)。
    * 範囲にポートを足すときは、その番号が bad port に当たらないか確かめること
@@ -543,13 +552,7 @@ export async function bootSpare(
       DENPA_AUTOSTART: autostart ? "1" : "0",
       DENPA_VERSION: "v1.0.0",
       SHUTDOWN_WAIT: "0",
-      // 定期処理は止め、テストから API で走らせる (`boot` と同じ)
-      RECONCILE_INTERVAL: "86400000",
-      EPG_COLLECT_INTERVAL: "86400000",
-      CHANNEL_SYNC_INTERVAL: "86400000",
-      EPG_CHANNEL_TIMEOUT: "10000",
-      EPG_SWEEP_SETTLE: "500",
-      SCHEDULER_TICK: "500",
+      DENPA_TEST_TIMING: JSON.stringify(TEST_TIMING),
       START_MARGIN: "0",
       END_MARGIN: "500",
       DISK_LOW_THRESHOLD: "0",
@@ -589,7 +592,7 @@ export interface SecondAgent {
 
 /**
  * **2 台目の偽エージェント** (`66-agents`)。別の鍵と証明書で立ち (プロセスごとに作る)、名前は `name` (`AGENT_NAME`)。
- * 範囲の +2 と +3 (1 台目の偽エージェントの平文と TLS の次)。元の TS の置き場は `rawDir` (denpa と同じものを見せる)
+ * 範囲の +2 と +3 (1 台目の偽エージェントの平文と TLS の次)、`offset` が 4 なら +4 と +5。元の TS の置き場は `rawDir` (denpa と同じものを見せる)
  */
 export async function bootSecondAgent(
   index: number,
@@ -623,8 +626,8 @@ export async function bootSecondAgent(
 
 /**
  * **ライブを MPEG-2 をデコードできない端末として開く。** E2E は 127.0.0.1 で開くので家の中で、「自動」は
- * MPEG-2 → H.264 → AV1 の順 (`#lib/live-choice.ts` の `autoOrder`)。ライブの試験の多くは `<video>` (MSE) の H.264 で
- * 観ることを前提にしていて、H.264 はメニューに並ばない (`HIDDEN_CODECS`) ので選べない。そこでライブの画面 (`/live`) だけ
+ * MPEG-2 → H.264 → AV1 の順 (`#lib/live-choice.ts` の `autoOrder`)。ライブの試験の多くは「自動」のまま
+ * `<video>` (MSE) の H.264 で観ることを前提にしている。そこでライブの画面 (`/live`) だけ
  * WebGL2 が無いことにして (`raw/support.ts` の `rawUnsupported`)、自動に H.264 を選ばせる。録画の観る画面と追っかけはそのまま。
  * MPEG-2 で観る試験は `test.use({ liveMpeg2: true })` で外す。自分で作る文脈 (`browser.newContext`) にも呼ぶ
  */
@@ -676,7 +679,7 @@ export const test = base.extend<
     await use(stack.appUrl);
   },
   /*
-   * API から直接投げるとき用。
+   * API を直接呼ぶとき用。
    *
    * SvelteKit はフォーム形式の POST を Origin ヘッダで見ていて、付いていないものは
    * 「別のサイトからの送信」として断る。素の APIRequestContext は Origin を付けない
@@ -698,7 +701,7 @@ export const test = base.extend<
    * **資格情報を持たない fetch。** 断られることを確かめるためのもの。
    *
    * **Playwright の APIRequestContext は使えない。** `newContext` に資格情報を
-   * 渡していなくても認証を通ってしまう — 実測で、素の fetch が 401 を返す同じエンドポイントに
+   * 渡していなくても認証を通ってしまう。実測で、素の fetch が 401 を返す同じエンドポイントに
    * 対して 200 が返った (`test.use({ httpCredentials: undefined })` でも同じ)。
    * 素の fetch なら確実に持たない。
    */

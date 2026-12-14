@@ -6,9 +6,12 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Color
@@ -24,6 +27,7 @@ import android.os.PersistableBundle
 import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
+import android.system.OsConstants
 import android.util.Log
 import android.widget.Toast
 import java.io.File
@@ -41,12 +45,15 @@ import kotlin.concurrent.thread
  * - **部品が自分で終わったら、待ってから起動し直す。** 通知の「終了」のあとは起動し直さない
  * - **「終了」は部品のそれぞれに SIGTERM を 1 回送り、すべて終わったら常駐サービスを止める。** 録画中ならエージェントは録画が終わるまで待ち、そのあいだ通知は「録画が終わったら終了します」にして、
  *   ボタンを「すぐ終了」(2 回目の SIGTERM) に替える
+ * - 「終了」を通らずに常駐サービスが止められたときも、部品に SIGTERM を送る (起動の途中の部品にも)。アプリの更新・強制停止はプロセスごと
+ *   SIGKILL で落とされ、ここを通らない (PIX-DT295 は挿し直しが要る。docs/install-android.md「止める・始める」)
  * - 通知の本文 (チューナーの台数・録画中か) は、エージェントの `GET /denpa/tuners` を 10 秒ごとに読んで決める ([AgentClient])。
  *   denpa が起動の途中か起動し直しているあいだは、本文をそちらにする。denpa が `GET /api/health` に答えたら、通知に LAN の URL を出し、
  *   通知を押すとこの端末のブラウザで denpa を開く。「URL をコピー」はその URL をクリップボードに渡す
  * - **「QR を表示」は、2 分だけ通知を大きな画像の形にして、登録用の URL の QR を出す。** そのあいだのボタンは「終了」「登録用の URL をコピー」「閉じる」。
  *   合言葉が入るので、ロック画面には QR の無い通知を出す (ボタンは 3 つまでしか出ないので、登録用の URL のコピーはこちらに置く)
- * - 状態はどれも [worker] のスレッドで書き換える。メインのスレッドから読むのは、onStartCommand で通知を出し直すときだけ
+ * - 状態はどれも [worker] のスレッドで書き換える。メインのスレッドから読むのは、onStartCommand で通知を出し直すときと、onDestroy で録画中かを見るときだけ
+ *   (onDestroy の [destroyed] は [lifecycle] の中で触る)
  */
 class DenpaService : Service() {
     private lateinit var worker: Handler
@@ -72,11 +79,20 @@ class DenpaService : Service() {
     /** 動いているエージェントの PID (動いていなければ 0)。debug の受け口が使う */
     internal val agentPid: Int get() = agent.part?.pid ?: 0
 
+    /** エージェントが最後に答えた様子。worker が書き、onDestroy がメインのスレッドから読む */
+    @Volatile
     private var status: AgentStatus? = null
 
     /** denpa が `GET /api/health` に答えたか (最後に読んだとき) */
     private var serverUp = false
     private var stopping = false
+
+    /**
+     * onDestroy が呼ばれたか。[lifecycle] の中で触る。worker が部品を起動している途中に onDestroy が来ると、
+     * onDestroy が SIGTERM を送るときにはまだ [Slot.part] が入っていない。起動した側がこれを見て SIGTERM を送る
+     */
+    private var destroyed = false
+    private val lifecycle = Any()
     /** 出している通知の本文と URL と、QR を出しているか */
     private var shown: Triple<String, String?, Boolean>? = null
 
@@ -130,7 +146,17 @@ class DenpaService : Service() {
                 scheduleRestart()
                 return
             }
-            part = next
+            // onDestroy が先に部品を止め終えていたら、この部品にもここで SIGTERM を送る (起動の途中に常駐サービスが止められたとき)
+            val destroyedWhileStarting = synchronized(lifecycle) {
+                if (!destroyed) part = next
+                destroyed
+            }
+            if (destroyedWhileStarting) {
+                next.terminate()
+                holdWhileStopping()
+                Log.i(TAG, "起動の途中で常駐サービスが止められたため、${label}に SIGTERM を送りました")
+                return
+            }
             startedAt = SystemClock.elapsedRealtime()
             refresh()
         }
@@ -160,6 +186,26 @@ class DenpaService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    /**
+     * SD カードなどに、このアプリだけの置き場 (`Android/data/<パッケージ>/files`) を作らせる。本体は `/storage/` の下をこの名前で探して、
+     * 設定の「録画」の「保存先」に並べる (`storage-volumes.ts` の `readAndroidVolumes`)。Android はアプリにボリュームの直下を書かせないため、
+     * 起動したときとストレージが付いたとき (`ACTION_MEDIA_MOUNTED`) に呼ぶ
+     */
+    private fun prepareVolumes() {
+        try {
+            getExternalFilesDirs(null)
+        } catch (error: RuntimeException) {
+            Log.w(TAG, "外部ストレージの置き場を作れませんでした", error)
+        }
+    }
+
+    private val mounted = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) = prepareVolumes()
+    }
+
+    /** [mounted] を登録できたか。onCreate が途中で例外を出したあとの onDestroy で、登録していないものを外さない */
+    private var mountedRegistered = false
+
     override fun onCreate() {
         super.onCreate()
         instance = this
@@ -178,6 +224,15 @@ class DenpaService : Service() {
         wakeLock = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "denpa:agent")
         acquireWakeLock()
         broker = UsbBroker(this, File(dataDir, "u"), DeviceFilter.load(this)).also { it.start() }
+        prepareVolumes()
+        registerReceiver(
+            mounted,
+            IntentFilter(Intent.ACTION_MEDIA_MOUNTED).apply { addDataScheme("file") },
+            null,
+            worker,
+            Context.RECEIVER_NOT_EXPORTED,
+        )
+        mountedRegistered = true
         agent = Slot("エージェント", AGENT_TAG, agentFile) { Launch(emptyList(), agentEnvironment()) }
         server = serverSlot()
         slots = listOfNotNull(agent, server)
@@ -222,15 +277,40 @@ class DenpaService : Service() {
 
     override fun onDestroy() {
         instance = null
+        if (mountedRegistered) {
+            unregisterReceiver(mounted)
+            mountedRegistered = false
+        }
         broker?.stop()
         broker = null
         advertiser.stop()
-        // 止めると決める前にシステムに止められたときも、部品を残さない
-        for (slot in slots) slot.part?.terminate()
+        /*
+         * 止めると決める前にシステムに止められたときも、部品を残さない。起動の途中の部品は、起動した側が SIGTERM を送る (Slot.start)。
+         * 残すと、常駐サービスも wake lock も無いまま部品が動き、プロセスがフリーズされるか落とされたときに、PIX-DT295 に書いた設定が残る
+         */
+        val sent = synchronized(lifecycle) {
+            destroyed = true
+            slots.count { it.part?.terminate() == true }
+        }
+        /*
+         * 録画中のエージェントは、1 回目の SIGTERM では録画が終わるまで待つ。常駐サービスも wake lock も無くなれば録画は続けられず、
+         * 待つ間にプロセスがフリーズされるか落とされると設定が残るので、「すぐ終了」と同じく待たずに終了させる (「終了」のあとなら、上の SIGTERM が 2 回目になる)。
+         * 送るのは録画中と答えたあとだけ。答えたなら、合図を数える処理は登録済み。登録前の SIGINT は .NET の既定の処理で受け、機材を閉じずに終了しうる
+         */
+        if (!stopping && status?.recording == true && agent.part?.terminate(OsConstants.SIGINT) == true) {
+            Log.i(TAG, "録画中に常駐サービスが止められたため、録画を待たずにエージェントを終了させます")
+        }
         worker.removeCallbacksAndMessages(null)
         thread.quitSafely()
         if (wakeLock.isHeld) wakeLock.release()
+        // SIGTERM を送ってから、エージェントが機材の設定を戻して閉じるまで、端末をスリープさせない。worker を止めたあとは部品の終了を受け取らないので、時間で切る
+        if (sent > 0) holdWhileStopping()
         super.onDestroy()
+    }
+
+    /** SIGTERM を送ったあと、部品が機材の設定を戻して閉じるまで [STOPPING_WAKE] だけ端末をスリープさせない (時間で切れる) */
+    private fun holdWhileStopping() {
+        getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "denpa:stopping").acquire(STOPPING_WAKE)
     }
 
     /** 部品に共通の環境変数。置き場 (`DENPA_HOME`) はエージェントとサーバで同じ */
@@ -546,6 +626,12 @@ class DenpaService : Service() {
         const val POLL_INTERVAL = 10_000L
         const val RESTART_MIN = 5_000L
         const val RESTART_MAX = 60_000L
+
+        /**
+         * onDestroy で部品に SIGTERM を送ったあと、CPU を止めずにおく時間。エージェントが機材を閉じ終えるまでの目安
+         * (PIX-DT295 はカードの準備を最大 3 秒待ってから設定を戻す)。録画を待つ時間は含めない
+         */
+        const val STOPPING_WAKE = 10_000L
 
         /** 動いている常駐サービス (debug の受け口が使う) */
         @Volatile

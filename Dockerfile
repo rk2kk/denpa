@@ -36,7 +36,7 @@ RUN bun install
 # - **ローダーは ES の module にして、ワーカーの中からだけ読む** (`ENVIRONMENT=worker`)。
 #   ファイルの読み書き (`FILESYSTEM`) は使わないので外す。それだけで 40 KB ほど縮む
 # ---------------------------------------------------------------------------
-FROM docker.io/emscripten/emsdk:7.0.1@sha256:73aece2e0ab748487945ad117b79fc4d277e9f656e54fc800a9b1a0a6562715b AS mpeg2wasm
+FROM docker.io/emscripten/emsdk:7.0.5@sha256:b65cf3fb6a6737d45401458342164e1e5a1f20b5917bc4dc6c445bae6a0f10c1 AS mpeg2wasm
 # renovate: datasource=github-tags depName=FFmpeg/FFmpeg extractVersion=^n(?<version>.*)$
 ARG FFMPEG_VERSION=9.1
 COPY wasm/decoder.c /src/decoder.c
@@ -145,7 +145,7 @@ ENV FFPROBE=/usr/bin/ffprobe
 CMD ["bun", "scripts/capture-docs.ts"]
 
 # ---------------------------------------------------------------------------
-# ffmpeg (自前ビルド。AV1 libsvtav1/dav1d + H.264 x264 + Opus + Intel・AMD の GPU (VA-API) + NVIDIA NVENC (amd64) + Rockchip MPP (arm64)。
+# ffmpeg (自前ビルド。AV1 libsvtav1/dav1d + H.264 x264 + H.265 x265 + Opus + Intel・AMD の GPU (VA-API) + NVIDIA NVENC (amd64) + Rockchip MPP (arm64)。
 # 上流に送る直しがあれば patches/ から当てる。ARIB 字幕はデコードせずに写すだけなので
 # デコーダ (libaribcaption) は組み込まない。`-c:s copy` にデコーダは要らない)
 # ---------------------------------------------------------------------------
@@ -210,6 +210,12 @@ ARG SVT_AV1_VERSION=v4.3.0
 # 配布物は xiph のもの (GitHub の tar には組むときに生成するファイルが無い)
 # renovate: datasource=github-tags depName=xiph/opus extractVersion=^v(?<version>.*)$
 ARG OPUS_VERSION=1.6.1
+# x265 も**ソースから組んで libavcodec に静的に繋ぐ**。ライブとその場の変換で、AV1 を再生できない端末に送る H.265 に使う
+# (録画には使わない)。Debian の libx265 は libnuma を繋いで組まれていて、コンテナの中では NUMA のノードにスレッドを
+# 割り当てられず、スレッドの束を作らずに 1 本で動く (`No thread pool allocated, --wpp disabled`。trixie のコンテナで確かめた)。
+# libnuma を外して組むと、使えるコアの数だけスレッドを作る。ライブは 8 ビットで出すので、8 ビットだけを組む
+# renovate: datasource=bitbucket-tags depName=multicoreware/x265_git
+ARG X265_VERSION=4.2
 # Rockchip MPP (arm64 だけ。上の説明)。FFmpeg の configure が求めるのは pkg-config で `rockchip_mpp >= 1.3.8`
 # renovate: datasource=github-tags depName=rockchip-linux/mpp
 ARG MPP_VERSION=1.1.0
@@ -238,8 +244,8 @@ COPY patches/ /patches/
 # - lavfi の入力 (GPU の試しの素材) は wrapped_avframe で届くので、その「デコーダ」も要る。
 #   pcm_s16le のデコーダは lavfi の音 (sine) を受ける。データ放送だけの局のライブの無音 (live.ts の SILENCE) と、イメージの確かめで使う
 # - エンコーダ: wrapped_avframe と pcm_s16le は `-f null` の既定。mpeg2video は GPU の試しの素材、mjpeg はサムネイル、
-#   rawvideo は CM 検出のロゴのコマ。H.265 (hevc_*) は GPU のものだけで、libx265 は組まない
-#   (ソフトウェアでは H.265 をエンコードしない。docs/encode.md「H.265 は GPU でだけ」)。
+#   rawvideo は CM 検出のロゴのコマ。libx265 はライブとその場の変換で、AV1 を再生できない端末に送る H.265 にだけ使う。
+#   録画は H.265 を GPU でだけエンコードする (docs/encode.md「録画の H.265 は GPU でだけエンコードする」)。組んだあとに libx265 があるかも見る。
 #   nvenc は amd64、rkmpp は arm64 だけで、相手の arch では configure が黙って外す
 # - パーサ: demuxer が頼るのに configure が自分で足さないもの。画像の *_pipe は区切りをパーサに任せる
 # - bsf: extract_extradata は libavformat が入力を調べるときに使う (無いと `-ss` で途中から読んだ MPEG-2 が次のシーケンスヘッダまで
@@ -251,6 +257,7 @@ COPY patches/ /patches/
 #   (hwenc.ts の liveHwArgs の `cap`。フレームを CPU に降ろさないため)
 # - setparams・zscale・tonemap (libzimg) は 4K の局のライブで、HLG (BT.2020・10 ビット) を SDR (BT.709・8 ビット) に直す
 #   (live.ts の HLG_TO_SDR)
+# - xpsnr はエンコーダの画質を測る (encode-measure.ts。エンコードしたものと元の映像を輝度で比べる)
 # - sine はデータ放送だけの局のライブの無音 (live.ts の SILENCE) と、イメージの確かめの素材に使う
 # - testsrc2・telecine・tinterlace・noise は denpa は使わず、イメージの確かめで素材を作るためだけ
 #   (.github/image-smoke.sh と scripts/fps-smoke.ts)。合わせても数百 KB
@@ -281,6 +288,12 @@ RUN case "${TARGETARCH}" in \
       -DCMAKE_POSITION_INDEPENDENT_CODE=ON && \
     cmake --build build -j$(nproc) && cmake --install build && \
     mkdir -p /out/doc/svt-av1 && cp LICENSE.md PATENTS.md /out/doc/svt-av1/ && \
+    mkdir /tmp/x265 && cd /tmp/x265 && \
+    $CURL https://bitbucket.org/multicoreware/x265_git/downloads/x265_${X265_VERSION}.tar.gz | tar -xz --strip-components=1 && \
+    cmake -S source -B build -DCMAKE_BUILD_TYPE=Release -DENABLE_SHARED=OFF -DENABLE_CLI=OFF -DENABLE_LIBNUMA=OFF \
+      -DENABLE_HDR10_PLUS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON && \
+    cmake --build build -j$(nproc) && cmake --install build && \
+    mkdir -p /out/doc/x265 && cp COPYING /out/doc/x265/ && \
     mkdir /tmp/ffmpeg_sources && cd /tmp/ffmpeg_sources && \
     $CURL https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.bz2 | tar -xj --strip-components=1 && \
     for p in /patches/ffmpeg-*.patch; do [ -e "$p" ] || continue; patch -p1 --fuzz=0 < "$p"; done && \
@@ -294,6 +307,7 @@ RUN case "${TARGETARCH}" in \
       --enable-libopus \
       --enable-libsvtav1 \
       --enable-libx264 \
+      --enable-libx265 \
       --enable-libdav1d \
       --enable-libzimg \
       --enable-vaapi \
@@ -302,18 +316,18 @@ RUN case "${TARGETARCH}" in \
       --disable-everything \
       --disable-network \
       --enable-decoder=mpeg2video,h264,aac,opus,libdav1d,png,mjpeg,webp,hevc,ac3,eac3,mp2,aac_latm,wrapped_avframe,pcm_s16le \
-      --enable-encoder=libsvtav1,libx264,libopus,aac,h264_vaapi,av1_vaapi,hevc_vaapi,h264_nvenc,av1_nvenc,hevc_nvenc,h264_rkmpp,hevc_rkmpp,h264_v4l2m2m,hevc_v4l2m2m,mpeg2video,mjpeg,rawvideo,wrapped_avframe,pcm_s16le \
+      --enable-encoder=libsvtav1,libx264,libx265,libopus,aac,h264_vaapi,av1_vaapi,hevc_vaapi,h264_nvenc,av1_nvenc,hevc_nvenc,h264_rkmpp,hevc_rkmpp,h264_v4l2m2m,hevc_v4l2m2m,mpeg2video,mjpeg,rawvideo,wrapped_avframe,pcm_s16le \
       --enable-hwaccel=mpeg2_vaapi,h264_vaapi \
       --enable-demuxer=mpegts,matroska,mov,ffmetadata,image2,png_pipe,jpeg_pipe,webp_pipe \
       --enable-muxer=matroska,mp4,adts,avif,rawvideo,null,image2,mpegts \
       --enable-parser=mpegvideo,h264,aac,av1,opus,png,mjpeg,webp,hevc,ac3,mpegaudio,aac_latm \
       --enable-bsf=aac_adtstoasc,extract_extradata \
-      --enable-filter=buffer,buffersink,abuffer,abuffersink,null,anull,format,aformat,scale,aresample,trim,atrim,fps,transpose,hflip,vflip,rotate,bwdif,setsar,scdet,metadata,ametadata,silencedetect,channelsplit,pan,hwupload,deinterlace_vaapi,scale_vaapi,crop,split,vstack,field,separatefields,signalstats,thumbnail,nullsrc,testsrc2,sine,telecine,tinterlace,noise,overlay,setparams,zscale,tonemap \
+      --enable-filter=buffer,buffersink,abuffer,abuffersink,null,anull,format,aformat,scale,aresample,trim,atrim,fps,transpose,hflip,vflip,rotate,bwdif,setsar,scdet,metadata,ametadata,silencedetect,channelsplit,pan,hwupload,deinterlace_vaapi,scale_vaapi,crop,split,vstack,field,separatefields,signalstats,thumbnail,nullsrc,testsrc2,sine,telecine,tinterlace,noise,overlay,setparams,zscale,tonemap,xpsnr \
       --enable-indev=lavfi \
       --enable-protocol=file,pipe \
     && \
     make -j$(nproc) && make install && \
-    want="h264_v4l2m2m hevc_v4l2m2m" && \
+    want="libx265 h264_v4l2m2m hevc_v4l2m2m" && \
     if [ "${TARGETARCH}" = arm64 ]; then want="$want h264_rkmpp hevc_rkmpp"; fi && \
     for e in $want; do \
       /usr/local/bin/ffmpeg -hide_banner -encoders | grep -qw "$e" || { echo "ffmpeg に $e が組み込まれていません" >&2; exit 1; }; \
@@ -426,7 +440,7 @@ COPY --from=mpeg2wasm /opt/denpa/mpeg2 /mpeg2
 # (エージェントを同じコンテナに入れる denpa-aio は libssl を要るので、あちらで足す。.github/aio.Dockerfile)。
 # その段が「土台にもうあるライブラリ」を見分けるのにも使うので、段に名前を付けておく
 # ---------------------------------------------------------------------------
-FROM gcr.io/distroless/base-nossl-debian13:latest@sha256:f21fdfe4ede467d9ea8a6caaec1f8381ea4502243a3e8bb1c43df80c6fbaaeae AS distroless
+FROM gcr.io/distroless/base-nossl-debian13:latest@sha256:aab9cf53da97798026be648b5437aedac7ea65ef03cdc43b2a5f362e07f4f603 AS distroless
 
 # ---------------------------------------------------------------------------
 # 本番イメージへ写すライブラリを集める段。**本番イメージにはシェルも apt も無い**ので、
@@ -466,7 +480,7 @@ COPY --from=ffmpeg /out/bin/ /usr/local/bin/
 COPY --from=ffmpeg /out/lib/ /usr/local/lib/
 # AMD の VA-API ドライバ (`mesa` 段。arm64 では空)。Debian のパッケージのものではないので、下で別に扱う
 COPY --from=mesa /out/dri/ /usr/local/lib/dri/
-# 自前で組んだもののうち、Debian のパッケージの copyright に載らないもののライセンス (Opus・SVT-AV1・arm64 の Rockchip MPP・amd64 の Mesa)
+# 自前で組んだもののうち、Debian のパッケージの copyright に載らないもののライセンス (Opus・SVT-AV1・x265・arm64 の Rockchip MPP・amd64 の Mesa)
 COPY --from=ffmpeg /out/doc/ /rootfs/usr/share/doc/
 COPY --from=mesa /out/doc/ /rootfs/usr/share/doc/
 
@@ -528,6 +542,9 @@ RUN --mount=type=bind,from=distroless,target=/distroless \
 # 中を見たいときはシェルのあるコンテナを横に付ける (docs/install.md「うまくいかないとき」)
 # ---------------------------------------------------------------------------
 FROM distroless AS runtime
+# 上の説明のとおり root で動かすので、Trivy の DS-0002 (root で動く) は無視する
+# trivy:ignore:DS-0002
+USER root
 WORKDIR /app
 # BUN_RUNTIME_TRANSPILER_CACHE_PATH=0 は、bun が動いている間にコンテナの中 (/root/.bun) へ書く変換のキャッシュを切る
 # (bun の公式イメージと同じ。コンテナを作り直せば消えるので、溜めても得が無い)

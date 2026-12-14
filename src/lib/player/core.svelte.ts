@@ -38,6 +38,12 @@ import {
   tunedCloses,
   wantsData,
 } from "#lib/components/player/data-receive.js";
+import {
+  capStep,
+  DATA_SAVER_KEY,
+  saverTop,
+  storedDataSaver,
+} from "#lib/components/player/data-saver.js";
 import { eachFrame } from "#lib/components/player/frames.js";
 import { inPictureInPicture } from "#lib/components/player/pip.svelte.js";
 import {
@@ -48,6 +54,7 @@ import {
 } from "#lib/components/player/unslip.js";
 import { writeCookie } from "#lib/cookie.js";
 import { broadcastHevcPlayable, browserHevcProbe } from "#lib/hevc-4k.js";
+import { read, write } from "#lib/keep.js";
 import {
   holdsDown,
   LagMeter,
@@ -57,7 +64,6 @@ import {
   replacesWarning,
   RESTARTING_MOST,
   retryAfterMs,
-  rungFields,
   servedStep,
   stepFields,
   STUCK_LEAST,
@@ -88,6 +94,7 @@ import {
   type Tuned,
   type YieldedRecording,
 } from "#lib/live.js";
+import { autoplay } from "#lib/player/autoplay.js";
 import { fallBackTo, openCanvas } from "#lib/player/canvas-sink.js";
 import { CaptionLayer } from "#lib/player/captions.svelte.js";
 import { ChaseClock } from "#lib/player/clock-chase.svelte.js";
@@ -117,7 +124,7 @@ import {
   canvasSupport,
   rawUnsupported,
 } from "#lib/raw/support.js";
-import { LOWEST_RUNG, type Pace } from "#lib/rungs.js";
+import { type Pace } from "#lib/rungs.js";
 import { KeyGate } from "#lib/ts/key-gate.js";
 import {
   type PickedMediaSource,
@@ -145,12 +152,12 @@ const BUDGET = 120 * 1024 * 1024;
 /** 戻れる幅の下限 (秒)。ここまで縮めても足りないなら、そもそも抱えられない */
 const KEEP_LEAST = 20;
 /**
- * 刈るときに再生位置の後ろへ残す幅 (秒)。
+ * 刈った所から再生位置を移す先までの幅 (秒。`trim`)。
  *
- * ちょうどで切ると、出している最中のところを取り上げることになる。数秒あれば
+ * 移すのはライブで、再生位置が刈った所より前に残っていたときだけ。ちょうどに置くと、まだ捨て終えていないところを読みに行く。数秒あれば
  * 押し戻し (`pacing` の詰め) にも足りる
  */
-const BEHIND = 2;
+const AFTER_CUT = 2;
 /**
  * 映した 1 枚ごとにバッファを見るときの、`pace` を回す間隔 (ms)。**塊が届かない間も止まる前に手を打つ。**
  *
@@ -253,15 +260,20 @@ export interface PlaybackOptions {
   /** 開いた名前が家の中か (サーバが決める。`server/viewing.ts`)。「自動」の形式を決めるのに使う */
   indoor?: boolean;
   /**
-   * ライブで H.265 を出せるか (ライブのエンコーダが GPU のときだけ。サーバが決める。`server/viewing.ts`)。
+   * ライブで H.265 を出せるか (GPU に載るか、ソフトウェアで段 0 を流せるとき。サーバが決める。`server/viewing.ts`)。
    * 追っかけは渡しても使わない (段 0 の追っかけは H.265 を出さない。段を下げた変換はサーバが `playable` から選ぶ)
    */
   hevc?: boolean;
   /**
-   * その場でエンコードできるコーデック (AV1 → H.265 → H.264 の順。サーバが決める。`server/viewing.ts` の `liveCodecs`)。
+   * その場でエンコードできるコーデック (GPU に載るものが先で、それぞれの中は AV1 → H.265 → H.264 の順。サーバが決める。`server/viewing.ts` の `liveCodecs`)。
    * コーデックのメニューには、この先頭から端末で再生できるものを 1 つだけ並べる (`menuCodec`)。省くと H.264 だけ
    */
   liveCodecs?: readonly LiveCodec[];
+  /**
+   * 4K の局でその場でエンコードできるコーデック (サーバが決める。`server/viewing.ts` の `uhdCodecs`)。4K の局では `liveCodecs` の代わりに
+   * 使う (`encodable`)。4K の局はソフトウェアの AV1 を使わないので、`liveCodecs` と違うことがある。省くと H.264 だけ
+   */
+  uhdCodecs?: readonly LiveCodec[];
 }
 
 export interface PlaybackCoreOptions extends PlaybackOptions {
@@ -289,6 +301,11 @@ export function playbackCore(options: PlaybackCoreOptions) {
   let delay = $state<number | null>(null);
   /** 止めているか。**押して止めた間も受け取り続ける** */
   let paused = $state(false);
+  /**
+   * 消音の自動再生も断られて止めている (`play`)。押されたら、ライブは放送の今から鳴らす (`toggle`)。
+   * まだ何も映していないので、止めた所から見せるものが無い
+   */
+  let autoplayRefused = false;
   /**
    * 止めている間に抱えきれなくなって、受け取ったぶんを捨てたか。そのまま再生しても数秒で
    * 行き止まりになるので、押されたら取り直す (`toggle`)
@@ -321,6 +338,12 @@ export function playbackCore(options: PlaybackCoreOptions) {
    * 覚えていたエンコードするものがメニューに並んでいなければ、自動として扱う (`inUse`。値は書き換えない)
    */
   let choice = $state<LiveChoice>(options.choice ?? "auto");
+  /**
+   * データセーバー (`components/player/data-saver.ts`)。オンの間は「自動」として扱い (`inUse`)、段 3 より上げない (`askedNow`)。
+   * **組むときに読む。** 開いた直後の選局 (`routes/live` の `onMount`) が `$effect` より先に走るので、`$effect` で読むと最初の指示に間に合わない。
+   * サーバで組むときは読めずにオフ (`keep.read`) で、画面で組み直すときに読む
+   */
+  let dataSaver = $state(storedDataSaver(read(DATA_SAVER_KEY)));
   /** AV1 を受け取れなかった (`start`)。**この画面を開いている間は**自動で AV1 を選ばない。選び直せば試し直す */
   let av1GaveUp = false;
   /**
@@ -422,7 +445,7 @@ export function playbackCore(options: PlaybackCoreOptions) {
   let awaiting = false;
   /** 詰まっているか。`<video>` は `waiting` から `playing` まで、canvas は詰まった次の刻みまで (`adapt`) */
   let stuck = false;
-  /** 段を下げた変換で GPU のエンコードが失敗したコーデック (AV1・H.265 はソフトウェアに切り替えない)。段を下げるときの `playable` から外す */
+  /** 段を下げた変換を GPU で出せず、サーバがソフトウェアでも出さなかったコーデック (AV1・H.265)。段を下げるときの `playable` から外す */
   const rungOff = new Set<LiveCodec>();
   /** `encode`・`pinned` の断り書きと、最後に出した時刻。その状態が `ADAPT_HOLD` のあいだ来なければ消す */
   let standing: { text: string; at: number } | null = null;
@@ -651,18 +674,19 @@ export function playbackCore(options: PlaybackCoreOptions) {
   let fromAir = $state<number | null>(null);
   /**
    * 映像の遅れの、これまでの最大 (秒。MediaSource を作り直すと 0)。いまの値はたいてい `unslip` が直したあとなので、
-   * 飛び直す前にどこまで開いたかを残す。0 のままずれるなら、ずれているのは中身 (エンコードした時点) のほう
+   * 飛び直す前にどこまで開いたかを残す。0 のままずれるなら、ずれているのは中身 (エンコードした時点) のほうか、
+   * 遅れを測れない端末 (`slipHidden`) での overlay の表示の遅れ。どちらも同じに見える
    */
   let slipMost = $state(0);
+  /*
+   * 映像の遅れは JS から見えないことがある (Windows のブラウザは映像を overlay に出す)。そういう端末 (`slipHidden`) では、
+   * `<video>` に動画を読み込んでから 5 秒映したところで 1 回 (`follow`) と、途切れ (`stalled`) のたびに (`settle`) 測らずに飛び直す。
+   * コマ落ちを合図にしない理由は `unslip.ts` の `UNSLIP_EVERY` の下
+   */
   /** 映像だけ遅れたときの飛び直し (`unslip.ts`) */
-  const unslipping = unslipper();
+  const unslipping = unslipper(Date.now, slipHidden());
   /** デコードが追いついていないか (`unslip.ts` の `DecodeLag`)。「自動」の段を下げる合図と、再生を速めないかを決める */
   const decodeLag = new DecodeLag();
-  /*
-   * 映像の遅れは JS から見えないことがある (Windows のブラウザは映像を DOM と別の面に出す)。
-   * そういう端末 (`slipHidden`) では、途切れ (`stalled`) のたびに飛び直す (`settle`)。コマ落ちを合図にしない理由は `unslip.ts` の `UNSLIP_EVERY` の下
-   */
-  const hidesSlip = slipHidden();
   /** バッファが足りた最初の時刻。**映像を待ちきりにしないため** (`canStart`) */
   let enoughAt = 0;
   /** 繋ぎ直しを待っている最中か (`retry` の `retrying` と `flowing`)。画面に出すので `$state` に写す */
@@ -757,7 +781,7 @@ export function playbackCore(options: PlaybackCoreOptions) {
 
   /** 字幕を貼り直し続けている映像。**1 つにつき 1 本** */
   let following: HTMLVideoElement | null = null;
-  /** `seeking` を聞いている映像。同じ映像に戻ってきてもリスナーを重ねない */
+  /** `seeking` と `loadstart` を聞いている映像。同じ映像に戻ってきてもリスナーを重ねない */
   const seekWatched = new WeakSet<HTMLVideoElement>();
 
   /**
@@ -771,8 +795,14 @@ export function playbackCore(options: PlaybackCoreOptions) {
     if (!seekWatched.has(video)) {
       seekWatched.add(video);
       video.addEventListener("seeking", () => {
-        if (following === video) unslipping.seeked();
+        if (following === video) unslipping.seeked(video);
       });
+      /*
+       * 動画を読み込むたび (`src` を差した・作り直した) に、映した時間を数え直す (`unslipper` の `begin`)。
+       * 裏に回しても外さない。`waiting` と同じ所に付けると、裏で差した `src` の `loadstart` を取りこぼす。
+       * 裏の段では `src` を差したあとにここへ来るので最初の 1 回は取りこぼすが、状態の無い `<video>` は、`begin` を呼んだ直後と同じに扱う
+       */
+      video.addEventListener("loadstart", () => unslipping.begin(video));
     }
     eachFrame(video, (frame) => {
       // 別の映像に移ったら、こちらは閉じる
@@ -789,6 +819,8 @@ export function playbackCore(options: PlaybackCoreOptions) {
           if (slip > SLIP_MOST) decodeLag.late(Date.now());
           unslip(video, slip);
         }
+        // 遅れを測れない端末は、読み込んでから 5 秒映したところで 1 回飛ぶ (`unslipper` の `settleJump`)
+        if (unslipping.settleJump(video, frame)) unslipped();
       }
       paint(video.currentTime);
       // 塊が届かない間もバッファを見て、ときどき `pace` を回す (`PACE_EVERY`)
@@ -896,9 +928,9 @@ export function playbackCore(options: PlaybackCoreOptions) {
     upAsk = null;
     /*
      * 互換モードで H.264 を描けない (打ち切って MPEG-2 に移った・VideoDecoder が H.264 を持たない)。段を下げた先は、
-     * GPU でエンコードできるものが無ければソフトウェアの H.264 になる (`server/live.ts` の `rungCodec`) ので描けない
+     * GPU でもソフトウェアでも AV1 をその段で出せなければ H.264 になる (`server/live.ts` の `rungCodec`) ので描けない
      */
-    if (compat && !playable().includes("h264")) return;
+    if (!canStep()) return;
     /*
      * 放送に対する遅れ (`LagMeter`)。追っかけは録画を実時間より速く読むので測らない。端を測れない刻みも渡す
      * (刻みの間で、メインスレッドが塞がっていたかを見るため)
@@ -924,6 +956,8 @@ export function playbackCore(options: PlaybackCoreOptions) {
       // canvas に描く経路は自分で変換した映像へ戻る (`raw/budget.ts`)。`<video>` だけ渡す
       behind: !canvas && decodeLag.behind(now),
       codec,
+      // データセーバーの上限 (`adapt.ts` の「上限」)
+      ...saverTop(capped()),
     });
     // canvas の詰まりには終わりの合図が無い。1 回の刻みで数える
     if (canvas) stuck = false;
@@ -1103,11 +1137,6 @@ export function playbackCore(options: PlaybackCoreOptions) {
      */
     if (holdsDown(decision.reason, now, restartingAt, holdDownUntil, revert))
       return;
-    /*
-     * 追っかけには音声だけが無い。段 3 のまま流す。互換モードも同じ (映像の無い fMP4 を canvas に流す経路を
-     * 確かめていない)
-     */
-    if (step === "audio" && (chase !== null || compat)) return;
     standing = null;
     // 上げたなら、映り始めるまでを数える (`adapt` の `PROBE_START`)
     upAsk = decision.reason === "restored" ? { from: served, at: now } : null;
@@ -1142,27 +1171,32 @@ export function playbackCore(options: PlaybackCoreOptions) {
    * 互換モードは canvas に描けるもの (`canvasCan`。H.265 は描かない)
    */
   function playable(): LiveCodec[] {
+    return playableAll().filter((id) => !rungOff.has(id));
+  }
+
+  /**
+   * 段 0 の指示に付ける再生できるコーデック (`live-adapt.ts` の `stepFields`)。段を下げて映らなかったもの (`rungOff`) は外さない。
+   * 段 0 ではサーバがこれで、AV1・H.265 をソフトウェアで出すか H.264 にするかを決める
+   */
+  function playableAll(): LiveCodec[] {
     return LIVE_CODECS.map((c) => c.id).filter(
       (id) =>
-        !rungOff.has(id) &&
         !(id === "av1" && av1GaveUp) &&
         !(id === "hevc" && hevcGaveUp) &&
         (compat ? !compatGaveUp && canvasCan(id) : mseCan(id)),
     );
   }
 
-  /**
-   * 映像だけ遅れているのを、その場へ飛び直して直す (`unslip.ts`)。測った遅れ (`measured`) があれば
-   * `SLIP_MOST` を超えたときだけ、無ければ遅れを見ずに飛ぶ (途切れたとき。`settle`)
-   */
-  function unslip(video: HTMLVideoElement, measured?: number): void {
-    const jumped =
-      measured === undefined
-        ? unslipping.jump(video)
-        : unslipping.fix(video, measured);
-    if (!jumped) return;
-    // 測った遅れで飛んだときだけ数える。測れない端末が詰まって飛ぶぶんはデコードの重さではない
-    if (measured !== undefined) decodeLag.jumped(Date.now());
+  /** 映像だけ遅れているのを、その場へ飛び直して直す (`unslip.ts`)。測った遅れ (`measured`) が `SLIP_MOST` を超えたときだけ飛ぶ */
+  function unslip(video: HTMLVideoElement, measured: number): void {
+    if (!unslipping.fix(video, measured)) return;
+    // 測った遅れで飛んだときだけ数える。測れない端末が測らずに飛ぶぶんはデコードの重さではない
+    decodeLag.jumped(Date.now());
+    unslipped();
+  }
+
+  /** 飛び直した (`unslip`・測れない端末が測らずに飛んだ)。「映像の遅れを補正」に数える */
+  function unslipped(): void {
     slips++;
     slip = 0;
     // これで上がる `waiting` は数えない (`quiet`)
@@ -1425,12 +1459,12 @@ export function playbackCore(options: PlaybackCoreOptions) {
       // 作り直したあとの前の MSE の失敗は、新しい MSE の捨て直しを止めない
       if (mine === feedRun) trimHeld = true;
     });
-    if (element !== null && at < cut) element.currentTime = cut + BEHIND;
+    if (element !== null && at < cut) element.currentTime = cut + AFTER_CUT;
   }
 
   /**
    * ここより前は捨ててよい (秒。`MseSinkOptions.keepFrom`)。届いている端から戻れる幅 (`keepFor`) より前。
-   * 追っかけは、いま出している所の `BEHIND` 秒前より後ろを捨てない
+   * 追っかけは、いま出している所の `BEHIND` 秒 (`clock-chase.svelte.ts`) 前より後ろを捨てない
    */
   function keepFrom(): number {
     const want = (bufferEnd() ?? 0) - keepFor();
@@ -1461,11 +1495,16 @@ export function playbackCore(options: PlaybackCoreOptions) {
     // 捨てられたコマも同じ間隔で読む (canvas で描くとき。`<video>` のぶんは `pace` が足し上げる)。**選局からの通し**
     if (engine !== null) dropped = engine.dropped;
     /*
-     * **遅れが見えない端末は、途切れたら飛び直す** (`unslipping` の下の説明)。測れた遅れ (`slip`) を待たない。
+     * **遅れが見えない端末は、途切れたら飛び直す** (`unslipping` の上の説明)。測れた遅れ (`slip`) を待たない。
      * 見える端末では飛ばない (遅れていなくても音が 0.02 秒飛ぶ。`slipHidden`)。canvas で描く経路には要らない (映像は音の時計を追うだけ)
      */
-    if (due.stalled && hidesSlip && element !== null && !canvas)
-      unslip(element);
+    if (
+      due.stalled &&
+      element !== null &&
+      !canvas &&
+      unslipping.stalled(element)
+    )
+      unslipped();
     pacer.settle(now);
     if (engine !== null) engine.target = pacer.target;
   }
@@ -1474,18 +1513,19 @@ export function playbackCore(options: PlaybackCoreOptions) {
    * 鳴らす。断られたら音をやめて映像だけ出す (前回の局で勝手に始めるので、開いた直後は自動再生として断られる)
    */
   async function play(video: HTMLVideoElement): Promise<void> {
-    video.muted = silenced;
-    try {
-      await video.play();
-    } catch {
-      video.muted = true;
-      silenced = true;
-      try {
-        await video.play();
-      } catch {
-        // 消音でも断られた。画面の再生ボタンを押してもらう
-      }
-    }
+    const mine = feedRun;
+    const result = await autoplay(video, silenced);
+    if (result === "played") return;
+    silenced = true;
+    /*
+     * 消音でも断られた (`autoplay.ts`)。止めたことにして画面の再生ボタンを押してもらう。動いていることにしたままだと、
+     * 進まない位置を詰めようと先へ飛び続け、貯まっていくバッファを回線のせいにして「回線が細いため」と出していた (#3432)。
+     * 待っている間に選び直した・入れ替えた・押して止めたときは、もう別の再生なので触らない
+     */
+    if (result !== "refused" || mine !== feedRun || element !== video || paused)
+      return;
+    paused = true;
+    autoplayRefused = true;
   }
 
   /** 音を出す。**押されて呼ばれる**。ここまで来ればブラウザは断らない */
@@ -1494,6 +1534,11 @@ export function playbackCore(options: PlaybackCoreOptions) {
     engine?.unmute();
     if (element === null || canvas) return;
     element.muted = false;
+    // 自動再生を断られて止めていた。押されたので、再生ボタンと同じく鳴らし始める
+    if (autoplayRefused) {
+      toggle();
+      return;
+    }
     void element.play().catch(() => {
       /* 押したのに断られることはない */
     });
@@ -1508,7 +1553,8 @@ export function playbackCore(options: PlaybackCoreOptions) {
 
   /**
    * 止める・再開する。止めても受け取りは続き、止めた時点で追っかけに入る (再開しても放送の今へ飛ばない。
-   * 戻りたいときは `goLive`)
+   * 戻りたいときは `goLive`)。
+   * 自動再生を断られて止めていたライブ (`autoplayRefused`) だけは、再開すると放送の今へ飛ぶ
    */
   function toggle(): void {
     if (element === null) return;
@@ -1529,6 +1575,14 @@ export function playbackCore(options: PlaybackCoreOptions) {
     }
     if (paused) {
       paused = false;
+      /*
+       * 自動再生を断られて止めていた。まだ何も見ていないので、ライブは放送の今から鳴らす。
+       * 追っかけは開いた位置 (選んだ場面) のまま鳴らす。止めている間は先へ進めていないので、そこが観ようとした所
+       */
+      if (autoplayRefused) {
+        autoplayRefused = false;
+        if (chase === null) toLive(element);
+      }
       // 抱えきれずに受け取りを止めていた (`starved`。追っかけだけ)。止めた所から読み直す
       if (starved && chase !== null) {
         starved = false;
@@ -1567,15 +1621,21 @@ export function playbackCore(options: PlaybackCoreOptions) {
       if (paused) toggle();
       return;
     }
+    if (element === null || !toLive(element)) return;
+    if (paused) toggle();
+  }
+
+  /** 貯める量だけ手前へ飛んで、追っかけをやめる (`goLive`)。持っているものが無ければ何もせずに false を返す */
+  function toLive(video: HTMLVideoElement): boolean {
     const end = bufferEnd();
     const head = bufferStart();
-    if (element === null || head === null || end === null) return;
-    element.currentTime = Math.max(head, end - pacer.target);
+    if (head === null || end === null) return false;
+    video.currentTime = Math.max(head, end - pacer.target);
     chasing = false;
     speed = 1;
-    element.playbackRate = 1;
+    video.playbackRate = 1;
     jumped();
-    if (paused) toggle();
+    return true;
   }
 
   /**
@@ -1693,6 +1753,7 @@ export function playbackCore(options: PlaybackCoreOptions) {
     running = false;
     delay = null;
     paused = false;
+    autoplayRefused = false;
     // 取り直すのだから、捨てたことは持ち越さない
     starved = false;
     live = true;
@@ -1901,6 +1962,8 @@ export function playbackCore(options: PlaybackCoreOptions) {
       return;
     const before: LiveFormat = rawChosen && raw ? "raw" : codec;
     choice = next;
+    // データセーバーは「自動」の上限。手で選んだらオフにする (`toggleDataSaver`)
+    if (next !== "auto" && dataSaver) keepDataSaver(false);
     warning.clear();
     standing = null;
     compatGaveUp = false;
@@ -1912,23 +1975,82 @@ export function playbackCore(options: PlaybackCoreOptions) {
     if (next !== "auto") asked = 0;
     if (element === null) return;
     if (tuned !== null) remember(tuned, choice);
+    reselect(before);
+  }
+
+  /**
+   * **選び直したあと、リクエストし直すか決める** (`setChoice`・`toggleDataSaver`)。決まる形式と段が今と同じならリクエストし直さない。
+   * `before` は選び直す前の形式。リクエストし直したら true
+   */
+  function reselect(before: LiveFormat): boolean {
     // MPEG-2 をデコードできるかをまだ確かめていなければ、決まる形式が分からない。リクエストし直して確かめる
     const unknown = rawProblem === undefined && needsRawCheck();
+    const want = askedNow();
     // 段を下げて流しているなら、形式はサーバが選んでいる。自動のままなら変わらない
     const same =
-      served === 0 && asked === 0
+      served === 0 && want === 0
         ? decideFormat() === before
-        : next === "auto" && asked === served;
+        : inUse() === "auto" && want === served;
     if (!unknown && same && state !== "error") {
       // リクエストし直さなくても、選んだものを使えない理由は出す (MPEG-2 をデコードできない端末で MPEG-2 を選んだ。`pickFormat`)
-      if (served === 0 && asked === 0) pickFormat();
-      return;
+      if (served === 0 && want === 0) pickFormat();
+      return false;
     }
     requestAgain();
+    return true;
+  }
+
+  /** データセーバーを切り替えて、端末に覚える (`data-saver.ts`) */
+  function keepDataSaver(on: boolean): void {
+    dataSaver = on;
+    write(DATA_SAVER_KEY, on ? "1" : "0");
+  }
+
+  /**
+   * **データセーバーを切り替える** (⚙ の「データセーバー」)。切り替えると「自動」として扱うか (`inUse`) と段の上限
+   * (`askedNow`) が変わるので、選び直しと同じく決め直す (`reselect`)。断り書きは出さない (人が選んだことで、コーデックの行の値で分かる)。
+   * 回線で段を替える `act` は使わない (断り書きを出し、`lastDown` を残して切れたときに元の段へ戻す)。
+   * オフにしたら開いたときと同じく段 0 から (足りなければ今の決め方で下げる)。音声だけのまま「自動」なら、戻すのは今の決め方に任せる
+   */
+  function toggleDataSaver(): void {
+    const before: LiveFormat = rawChosen && raw ? "raw" : codec;
+    keepDataSaver(!dataSaver);
+    if (element === null) return;
+    if (staging !== null) dropSpare();
+    upAsk = null;
+    standing = null;
+    lastDown = null;
+    const from = served;
+    const up = !dataSaver && inUse() === "auto" && asked !== "audio";
+    if (!dataSaver && (inUse() !== "auto" || asked !== "audio")) asked = 0;
+    // 上げた段がいつまでも映り始めなければ戻す (`adapt` の `PROBE_START`)。回線で上げたときと同じ
+    if (reselect(before) && up && from !== 0) upAsk = { from, at: Date.now() };
+  }
+
+  /** データセーバーがオンで、段を動かせる (`canStep`) か。オンでも動かせない端末では上限を掛けない */
+  function capped(): boolean {
+    return dataSaver && canStep();
+  }
+
+  /** リクエストする段。データセーバーの上限を掛ける (`capStep`)。`asked` は回線で決めた段のまま持つ */
+  function askedNow(): Step {
+    return capStep(asked, capped());
+  }
+
+  /**
+   * 段を動かせるか (段を下げた変換を受け取れるか)。受け取れるコーデックが無い (MSE の無い端末・互換モードを打ち切った)、
+   * 互換モードで H.264 を描けないときは動かせない。段を下げた先は、GPU でもソフトウェアでも AV1 をその段で
+   * 出せなければ H.264 になる (`server/live.ts` の `rungCodec`)
+   */
+  function canStep(): boolean {
+    const list = playable();
+    return list.length > 0 && !(compat && !list.includes("h264"));
   }
 
   /** 選んでいるものから決まる形式が、MPEG-2 になりうるか (デコードできるかを確かめる必要があるか)。4K の局の放送のままは HEVC */
   function needsRawCheck(): boolean {
+    // データセーバーで段を下げるなら、MPEG-2 では流さない
+    if (capped()) return false;
     return (
       broadcastKind() === "mpeg2" &&
       (inUse() === "raw" || (inUse() === "auto" && options.indoor === true))
@@ -1979,7 +2101,7 @@ export function playbackCore(options: PlaybackCoreOptions) {
     });
   }
 
-  /** H.265 を使えるか。4K の局は放送の HEVC の詰め替えを再生できるか、TS の局はサーバが GPU でエンコードできて受け取れるか */
+  /** H.265 を使えるか。4K の局は放送の HEVC の詰め替えを再生できるか、追っかけでない TS の局はサーバがその場でエンコードできて (`options.hevc`) 受け取れるか */
   function hevcCan(): boolean {
     if (compat || hevcGaveUp) return false;
     if (broadcastKind() === "hevc") return broadcastHevc === true;
@@ -1987,21 +2109,31 @@ export function playbackCore(options: PlaybackCoreOptions) {
   }
 
   /**
-   * **コーデックのメニューに並べる、エンコードするもの (1 つだけ)。** サーバがその場でエンコードできる並び (`options.liveCodecs`) の
+   * **サーバがその場でエンコードできる並び。** 4K の局 (`broadcastKind` が `hevc`) は `options.uhdCodecs`、ほかは `options.liveCodecs`。
+   * TS で送る 4K の局は、答え (`tuned`) で HEVC と分かってから 4K の局の並びに替わる
+   */
+  function encodable(): readonly LiveCodec[] {
+    return broadcastKind() === "hevc"
+      ? (options.uhdCodecs ?? ["h264"])
+      : (options.liveCodecs ?? ["h264"]);
+  }
+
+  /**
+   * **コーデックのメニューに並べる、エンコードするもの (1 つだけ)。** サーバがその場でエンコードできる並び (`encodable`) の
    * 先頭から、この端末で再生できるもの (`#lib/live-choice.ts` の `shownCodec`)。再生できるかは MSE で受け取れるか (互換モードなら描けるか) で見て、
    * 途中で打ち切ったか (`av1GaveUp` など) は見ない (見るとメニューが開いている間に入れ替わる)。
    * H.265 は追っかけ・互換モード・4K の局 (放送のままが HEVC の詰め替え) では出さないので並びから外す
    */
   function menuCodec(): LiveCodec | null {
     const noHevc = compat || chase !== null || broadcastKind() === "hevc";
-    const codecs = (options.liveCodecs ?? ["h264"]).filter(
-      (id) => !(noHevc && id === "hevc"),
-    );
+    const codecs = encodable().filter((id) => !(noHevc && id === "hevc"));
     return shownCodec(codecs, (id) => (compat ? canvasCan(id) : mseCan(id)));
   }
 
   /** いま使う選択。覚えていたエンコードするものは、メニューに並んでいるもの (`menuCodec`) と同じときだけ (`keptChoice`) */
   function inUse(): LiveChoice {
+    // データセーバーは「自動」の上限。覚えている選択は書き換えない
+    if (dataSaver) return "auto";
     return keptChoice(choice, menuCodec());
   }
 
@@ -2009,8 +2141,8 @@ export function playbackCore(options: PlaybackCoreOptions) {
    * **選んでいるものから、リクエストする形式を決める。** 自動なら `autoCodec`。選んだものは使えればそのまま、
    * 使えなければ外と同じ順 (AV1 → H.265 → H.264、互換モードは AV1 → H.264 → MPEG-2) で代わりを探す。何も使えなければ null。
    * 使えるかは、MPEG-2 はデコードできて打ち切っていないか、AV1・H.265・H.264 は受け取れて (互換モードなら描けて) 打ち切っていないか。
-   * H.265 はそのうえで、ライブのエンコーダが GPU のときだけ (`options.hevc`)。互換モードと TS の局の追っかけでは使わない。
-   * 自動で選ぶ形式のうち、エンコードするものは、サーバがその場でエンコードできるもの (`options.liveCodecs`) を先に選び、どれも使えなければほかのものも選ぶ。
+   * H.265 はそのうえで、サーバがその場で出せるときだけ (`options.hevc`)。互換モードと TS の局の追っかけでは使わない。
+   * 自動で選ぶ形式のうち、エンコードするものは、サーバがその場でエンコードできるもの (`encodable`) を先に選び、どれも使えなければほかのものも選ぶ。
    * ライブと追っかけで決め方は同じ (使えない形式を外すだけ)。
    * **4K の局は、放送のままが HEVC の詰め替え** (`BroadcastCodec`)。MPEG-2 の場所に HEVC が入り (`autoOrder`)、H.265 は
    * 放送の HEVC を再生できるか (`hevcCan`) で決める
@@ -2018,7 +2150,8 @@ export function playbackCore(options: PlaybackCoreOptions) {
   function decideFormat(): LiveFormat | null {
     const kind = broadcastKind();
     const can = {
-      rawOk: kind === "mpeg2" && rawProblem === null && !rawGaveUp,
+      // データセーバーで段を下げるなら、放送のままの MPEG-2 では流さない (段を下げるのは変換だけ)
+      rawOk: kind === "mpeg2" && rawProblem === null && !rawGaveUp && !capped(),
       av1: compat
         ? !compatGaveUp && compatSupport?.av1 === true
         : !av1GaveUp && mseCan("av1"),
@@ -2027,7 +2160,7 @@ export function playbackCore(options: PlaybackCoreOptions) {
         ? !compatGaveUp && compatSupport?.h264 === true
         : mseCan("h264"),
       compat,
-      live: options.liveCodecs ?? ["h264"],
+      live: encodable(),
       broadcast: kind,
     };
     const chosen = inUse();
@@ -2046,7 +2179,7 @@ export function playbackCore(options: PlaybackCoreOptions) {
     const kind = broadcastKind();
     // MPEG-2 を選んでいてもデコードできない端末では、選択を自動に戻して覚え直す (開くたびに断り書きが出る)
     if (
-      choice === "raw" &&
+      inUse() === "raw" &&
       kind === "mpeg2" &&
       typeof rawProblem === "string"
     ) {
@@ -2282,11 +2415,8 @@ export function playbackCore(options: PlaybackCoreOptions) {
    */
   function wantedCommand(): Command | null {
     if (chase !== null) {
-      // 追っかけには音声だけが無い (ライブで音声だけにしていたまま録画に譲ったとき)。段 3 にする
-      const lowered = rungFields(
-        asked === "audio" ? LOWEST_RUNG : asked,
-        playable(),
-      );
+      // 段は選局と同じに足す (音声だけも `codec: "audio"`)。`codec` より後ろに置いて、音声だけなら上書きする
+      const lowered = stepFields(askedNow(), playable(), playableAll());
       return {
         type: "chase",
         recordingId: chase.recordingId,
@@ -2309,7 +2439,7 @@ export function playbackCore(options: PlaybackCoreOptions) {
         raw: wantsRaw(),
         ...(tuner === null ? {} : { tuner }),
         // 段を下げるなら段と再生できるコーデック (コーデックはサーバが選ぶ)。放送のままは外す
-        ...stepFields(asked, playable()),
+        ...stepFields(askedNow(), playable(), playableAll()),
       };
     }
     return null;
@@ -2582,7 +2712,7 @@ export function playbackCore(options: PlaybackCoreOptions) {
           !rungOff.has(codec)
         ) {
           /*
-           * 段を下げた変換で GPU のエンコードが失敗した (AV1・H.265 はソフトウェアに切り替えない)。段を下げている間はそのコーデックを
+           * 段を下げた変換を GPU で出せず、サーバがソフトウェアでも出さなかった (AV1・H.265)。段を下げている間はそのコーデックを
            * `playable` から外し、同じ段をリクエストし直す (サーバが次のコーデックを選ぶ)
            */
           rungOff.add(codec);
@@ -2597,7 +2727,7 @@ export function playbackCore(options: PlaybackCoreOptions) {
           broadcastKind() === "mpeg2"
         ) {
           /*
-           * H.265 でリクエストして失敗した (サーバが GPU でエンコードできなかった。ソフトウェアには切り替えられない)。
+           * H.265 でリクエストして失敗した (サーバが GPU でエンコードできず、ソフトウェアにも切り替えなかった)。
            * この画面を開いている間は H.265 をやめて、次の形式でリクエストし直す (`decideFormat`)。
            * 4K の局の `hevc` は詰め替えで GPU を使わないので、エラーは形式のせいではない。ここには入れない
            */
@@ -2870,10 +3000,8 @@ export function playbackCore(options: PlaybackCoreOptions) {
       if (broadcastHevc === undefined) checkBroadcastHevc();
     }
     const step = servedStep(notice);
-    // 追っかけで音声だけを選んでいたときは、実際には段 3 をリクエストしている (`wantedCommand`)
-    const requested = chase !== null && asked === "audio" ? LOWEST_RUNG : asked;
     // 映像の無い局の音声だけは、混んでいて下げられなかったのではない
-    if (!videoless && stepOrder(step) < stepOrder(requested)) {
+    if (!videoless && stepOrder(step) < stepOrder(askedNow())) {
       // サーバが混んでいて下げられなかった (理由は続く `notice`)。段の切り替えとして数えられないので、20 秒は同じ段を返させない
       adapter.refused(Date.now());
       asked = step;
@@ -2883,6 +3011,8 @@ export function playbackCore(options: PlaybackCoreOptions) {
     if (notice.codec !== "audio") codec = notice.codec;
     if (!media) return;
     if (notice.raw) startRaw(video);
+    // 互換モードの音声だけは、描けるコーデックを確かめずに開く (映像をデコードしない)
+    else if (compat && notice.codec === "audio") openEngine(video, "fmp4");
     else if (compat) startCompat(video, codec);
     // 音声だけ (AAC) を受け取れない端末は無いが、受け取れなければ H.264 と同じく理由を出して止まる
     else
@@ -2892,10 +3022,10 @@ export function playbackCore(options: PlaybackCoreOptions) {
         notice.codec === "audio" ? "h264" : notice.codec,
       );
     /*
-     * **映像の無い局 (`videoless`) は、前の局のフレームをすぐ剥がす。** 次のコマが来ないので、待つと `HOLD_MOST` まで残る。
-     * canvas に描く経路は canvas に前の局のフレームが残っているので、それも隠す (次の局の 1 枚目で出し直す)
+     * **映像の無い局 (`videoless`) と音声だけに下げたときは、前のフレームをすぐ剥がす。** 次のコマが来ないので、待つと `HOLD_MOST` まで残る。
+     * canvas に描く経路 (互換モード) は canvas に前のフレームが残っているので、それも隠す (映像の 1 枚目で出し直す。`RawEngine.hide`)
      */
-    if (videoless) {
+    if (videoless || step === "audio") {
       thaw();
       if (canvas) engine?.hide();
     }
@@ -3242,7 +3372,7 @@ export function playbackCore(options: PlaybackCoreOptions) {
       hidden ||
       inPictureInPicture() ||
       // 段 0 が MPEG-2 なら canvas に描く。裏の `<video>` では用意できない
-      (asked === 0 && wantsRaw())
+      (askedNow() === 0 && wantsRaw())
     ) {
       return false;
     }
@@ -3312,7 +3442,7 @@ export function playbackCore(options: PlaybackCoreOptions) {
          * canvas に描く形 (MPEG-2)・映像の無い局の答えも、裏の `<video>` では用意できない
          */
         if (
-          stepOrder(step) < stepOrder(asked) ||
+          stepOrder(step) < stepOrder(askedNow()) ||
           notice.raw ||
           notice.video === false
         ) {
@@ -3513,6 +3643,7 @@ export function playbackCore(options: PlaybackCoreOptions) {
     starved = false;
     ending = false;
     stuck = false;
+    trimHeld = false;
     droppedSeen = video.getVideoPlaybackQuality?.().droppedVideoFrames ?? 0;
     pacer.forgetFlow();
     clearCaptions();
@@ -3539,7 +3670,7 @@ export function playbackCore(options: PlaybackCoreOptions) {
     for (const data of made.held)
       ws.onmessage?.(new MessageEvent("message", { data }));
     video.playbackRate = 1;
-    unslipping.seeked();
+    unslipping.seeked(video);
     follow(video);
     void play(video);
   }
@@ -3826,6 +3957,11 @@ export function playbackCore(options: PlaybackCoreOptions) {
     },
     toggleReceiveData,
     listenData,
+    /** データセーバーがオンか (端末ごと。`data-saver.ts`) */
+    get dataSaver() {
+      return dataSaver;
+    },
+    toggleDataSaver,
     /** 字幕を出しているか */
     get captions() {
       return captions.on;

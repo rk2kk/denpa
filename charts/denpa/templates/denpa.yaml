@@ -41,7 +41,14 @@ spec:
       # NVIDIA の GPU を渡すランタイム (values.yaml の説明)
       runtimeClassName: {{ . | quote }}
       {{- end }}
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
       containers:
+        {{- if .Values.denpa.gpu.hostPath }}
+        # /dev/dri を開くため privileged で動かす (下の securityContext)。Trivy の KSV-0017 は無視する
+        # trivy:ignore:KSV-0017
+        {{- end }}
         - name: denpa
           image: "{{ .Values.image.denpa.repository }}:{{ .Values.image.denpa.tag }}"
           imagePullPolicy: {{ .Values.image.denpa.pullPolicy }}
@@ -59,8 +66,11 @@ spec:
             # 置き場所は既定値がそのままこの構成になっている (src/lib/server/config.ts)。
             # 同じ値を書き写すと、片方だけ直したときにどちらが効いているのか分からなくなる。
             # PROTOCOL_HEADER (x-forwarded-proto) は server.js が常に設定する
+            {{- with .Values.denpa.encodeConcurrency }}
+            # 録ったあとのエンコードの本数の上限。書かなければ測った値から決める (docs/encode.md)
             - name: ENCODE_CONCURRENCY
-              value: {{ .Values.denpa.encodeConcurrency | quote }}
+              value: {{ . | quote }}
+            {{- end }}
             {{- with .Values.denpa.oidcSecretName }}
             # OIDC でのログイン (docs/auth.md)。中身は chart の外で作った Secret
             - name: OIDC_ISSUER
@@ -120,15 +130,20 @@ spec:
               mountPath: /media/raw
             - name: encoded
               mountPath: /media/encoded
+            # 一時ファイル (GPU の確認・CM の検出)
+            - name: tmp
+              mountPath: /tmp
             {{- if .Values.denpa.gpu.hostPath }}
             - name: dri
               mountPath: /dev/dri
             {{- end }}
-          {{- if .Values.denpa.gpu.hostPath }}
-          # /dev/dri を開けるのは privileged だけ (デバイスの cgroup)。plugin を使うなら要らない
           securityContext:
+            # 書くのは上のボリュームだけ
+            readOnlyRootFilesystem: true
+            {{- if .Values.denpa.gpu.hostPath }}
+            # /dev/dri を開けるのは privileged だけ (デバイスの cgroup)。plugin を使うなら要らない
             privileged: true
-          {{- end }}
+            {{- end }}
           {{- with .Values.denpa.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
@@ -155,6 +170,8 @@ spec:
         - name: encoded
           persistentVolumeClaim:
             claimName: {{ include "denpa.pvcName" (dict "Values" .Values "key" "encoded" "name" "denpa-encoded") }}
+        - name: tmp
+          emptyDir: {}
         {{- if .Values.denpa.gpu.hostPath }}
         - name: dri
           hostPath:

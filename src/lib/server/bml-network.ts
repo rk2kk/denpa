@@ -11,7 +11,7 @@
  * 何を通して何を断るかの一覧は docs の「局ごとのドメイン表は持たない」に、数はこのファイルの定数 (`HOPS`・`LIMIT`・`TIMEOUT`・
  * `CONCURRENCY`・`PORTS`) にあります。
  *
- * 既定は**オン** (設定画面で切れる)。オフの間は 403 で、画面側も `isIPConnected` に 0 を返す。
+ * 既定は**オン** (設定画面でオフにできる)。オフの間は 403 で、画面側も `isIPConnected` に 0 を返す。
  * 断ったものは、何に繋ごうとしたかをログに出力します (`routes/api/bml/*`)。
  */
 
@@ -117,7 +117,7 @@ export function relayed(
 }
 
 /**
- * fetch・XHR からの読み込みでなければ 403 (`/api/bml/proxy` と `/api/bml/post` の入口)。
+ * fetch・XHR からの読み込みでなければ 403 (`/api/bml/proxy`・`/api/bml/post`・`/api/bml/confirm` の入口)。
  *
  * 中継を読むのは画面の fetch だけ (`DataBroadcast`・`HybridcastFrame`)。ページとして開かれたり、
  * `<img>` や `<script>` から読まれたりする筋合いは無いので、相手に繋ぐ前に断る。

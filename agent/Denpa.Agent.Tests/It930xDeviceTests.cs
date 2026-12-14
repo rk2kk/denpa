@@ -200,7 +200,7 @@ public class It930xDeviceTests
     }
 
     [Test]
-    public async Task 開くと_EP_0x84_の転送要求を出し_最初の受信機を開くときに入力を全部開け_閉じるときは入力を閉じてから読み出しを止める()
+    public async Task 開くと_EP_0x84_の転送要求を出し_最初の受信機が流し始めるときに入力を全部開け_閉じるときは入力を閉じてから読み出しを止める()
     {
         var (usb, _, _) = Fake();
         var device = Open(usb, "9-27", new FakeClock());
@@ -219,14 +219,19 @@ public class It930xDeviceTests
         await Assert.That(lines.Any(text => text.Contains("受信の始めに、ブリッジの TS のバッファを捨てました (EP 0x84 から 512 バイト)"))).IsTrue();
         // 機材を開いただけでは入力を開けない (電源を入れただけで初期化していない復調器の入力が溢れたため)
         await Assert.That(log).DoesNotContain("W DA4C=01");
-        // 最初の受信機を開いたときに、入力 0〜4 を全部開ける
+        // 受信機を開いただけでも開けない (選局してから流し始めるまでの間に、入力に TS を入れない)
         device.Frontend(0);
+        lock (usb.Log) log = [.. usb.Log];
+        await Assert.That(log).DoesNotContain("W DA4C=01");
+        // 最初の受信機が流し始めるときに、入力 0〜4 を全部開ける
+        device.Attach(0, new It930xTsOutput());
         lock (usb.Log) log = [.. usb.Log];
         var opened = log.IndexOf("W DA4C=01");
         await Assert.That(opened).IsGreaterThan(reading);
         await Assert.That(log.Skip(opened).Take(6)).IsEquivalentTo(new[] { "W DA4C=01", "W DA4D=01", "W DA4E=01", "W DA4F=01", "W DA50=01", "W DA5A=1F" });
         // 2 つ目の受信機では開け直さない
         device.Frontend(1);
+        device.Attach(1, new It930xTsOutput());
         lock (usb.Log) log = [.. usb.Log];
         await Assert.That(log.Count(line => line == "W DA4C=01")).IsEqualTo(1);
         device.Release();
@@ -261,7 +266,8 @@ public class It930xDeviceTests
         lock (usb.Log) log = [.. usb.Log];
         device.Release();
         It930xDevice.CloseIfIdle("9-40", TimeSpan.Zero);
-        var configured = log.IndexOf("W DA7C=67");
+        // TS の入力の設定と、NULL パケットを落とす表 (最後は入力 4 の PID のオフセット。IT930x の仕様書 6.2) を書いたあと
+        var configured = log.IndexOf("W DA89=00");
         string[] overflow = ["R DA39 1", "R DA57 1", "R DA8B 4"];
         // 溢れを読み、記録に添える TS の経路の状態を読む (読むだけ)
         await Assert.That(log.Skip(configured + 1).Take(overflow.Length)).IsEquivalentTo(overflow);
@@ -347,7 +353,8 @@ public class It930xDeviceTests
         device.Release();
         It930xDevice.CloseIfIdle("9-82", TimeSpan.Zero);
         var lines = Log.Recent.Snapshot().Select(line => line.Text).Where(text => text.Contains("9-82")).ToList();
-        var stopped = lines.Single(text => text.Contains("受信機 0 の TS を止めるときに TS のバッファが溢れていました"));
+        // 流している受信機が無くなったので、止めるときに入力も閉じる
+        var stopped = lines.Single(text => text.Contains("受信機 0 の TS を止め、TS の入力を閉じたときに TS のバッファが溢れていました"));
         await Assert.That(stopped).Contains("ms 前 (受信機 0 の TS を流し始めるとき) で、そのときは溢れていませんでした");
         var opened = lines.Single(text => text.Contains("開いたときに TS のバッファが溢れていました"));
         await Assert.That(opened).Contains("ms 前 (閉じるとき) で、そのときは全体の溢れ (0xDA39) 1、入力ごとの溢れ (0xDA57・0xDA8B〜) 0 0 0 0 0 でした");
@@ -393,7 +400,8 @@ public class It930xDeviceTests
         lock (usb.Log) log = [.. usb.Log];
         device.Release();
         It930xDevice.CloseIfIdle("9-41", TimeSpan.Zero);
-        var configured = log.IndexOf("W DA7C=67");
+        // TS の入力の設定と、NULL パケットを落とす表 (最後は入力 4 の PID のオフセット。IT930x の仕様書 6.2) を書いたあと
+        var configured = log.IndexOf("W DA89=00");
         await Assert.That(log.Skip(configured + 1).Take(4)).IsEquivalentTo(new[] { "R DA39 1", "R DA57 1", "R DA8B 4", "W D8C3=00" });
     }
 
@@ -873,7 +881,7 @@ public class It930xDeviceTests
         var device = Open(usb, "9-62", new FakeClock());
         try
         {
-            device.Frontend(0);
+            Stream(device, 0);
             int opened;
             lock (usb.Log) opened = usb.Log.LastIndexOf("W DA5A=1F");
             fail.Set();
@@ -909,7 +917,7 @@ public class It930xDeviceTests
         var device = Open(usb, "9-43", new FakeClock());
         try
         {
-            device.Frontend(0);
+            Stream(device, 0);
             int opened;
             lock (usb.Log) opened = usb.Log.LastIndexOf("W DA5A=1F");
             fail.Set();
@@ -930,6 +938,15 @@ public class It930xDeviceTests
         {
             device.Release();
         }
+    }
+
+    /// <summary>受信機を開いて、出口を付ける (TS を流している受信機に入るので、最初の 1 つなら入力を開ける)</summary>
+    internal static It930xTsOutput Stream(It930xDevice device, int receiver)
+    {
+        device.Frontend(receiver);
+        var output = new It930xTsOutput();
+        device.Attach(receiver, output);
+        return output;
     }
 
     /// <summary>TS の経路のレジスタ (5 つの入力で共有するもの) への書き込み</summary>
@@ -1141,11 +1158,18 @@ public class It930xDeviceTests
     public async Task 選局の途中で止めるために閉じられたら_止めたことが分かる失敗を返す()
     {
         var (usb, _, _) = Fake(disposedThrows: true);
-        var tuner = new It930xTuner("test", 0, () => Open(usb, "9-71", new FakeClock()), () => It930xDevice.CloseIfIdle("9-71", TimeSpan.Zero), "15v");
+        var opens = 0;
+        var tuner = new It930xTuner("test", 0, () =>
+        {
+            opens++;
+            return Open(usb, "9-71", new FakeClock());
+        }, () => It930xDevice.CloseIfIdle("9-71", TimeSpan.Zero), "15v");
         AfterLnbOn(usb, () => It930xDevice.Shutdown(port => port == "9-71"));
         var error = Assert.Throws<IOException>(() => tuner.Tune(ChannelTable.Parse("BS15:16625")!));
         await Assert.That(error.Message).IsEqualTo("止めるので、選局の途中で PLEX PX-MLT5PE (9-71) を閉じました");
         await Assert.That(error.InnerException).IsTypeOf<ObjectDisposedException>();
+        // 止めるために閉じたときは、開き直して選局し直さない
+        await Assert.That(opens).IsEqualTo(1);
         await Assert.That(LnbWrites(usb)).IsEquivalentTo(new[] { "W D8D3=01", "W D8D3=00" });
         tuner.Dispose();
     }
@@ -1286,8 +1310,8 @@ public class It930xDeviceTests
     public async Task 周波数は_kHz_に丸めて渡す()
     {
         // T13 は 473,142,857 Hz → 473,143 kHz (仕様書 5.1 の 473143 + (N - 13) × 6000)
-        await Assert.That(It930xTuner.Khz(ChannelTable.Parse("T13")!.Frequency)).IsEqualTo(473143u);
-        await Assert.That(It930xTuner.Khz(ChannelTable.Parse("T62")!.Frequency)).IsEqualTo(473143u + 49 * 6000);
+        await Assert.That(ChannelTable.Khz(ChannelTable.Parse("T13")!.Frequency)).IsEqualTo(473143u);
+        await Assert.That(ChannelTable.Khz(ChannelTable.Parse("T62")!.Frequency)).IsEqualTo(473143u + 49 * 6000);
     }
 
     // ---------------------------------------------------------------------
@@ -1352,5 +1376,491 @@ public class It930xDeviceTests
         {
             dir.Delete(true);
         }
+    }
+
+    // ---------------------------------------------------------------------
+    // スリープからの復帰 (#3522)。開いたままの機材のファームウェアが止まったら、次に使うときに開き直す
+    // ---------------------------------------------------------------------
+
+    /// <summary>PX-MLT5PE の偽の受信機につなぐポート。開くたびに新しい偽のブリッジを返す</summary>
+    private static FakeIt930xPort Port() => new((1, new FakeCxdBus(0x6C, 0x64)), (3, new FakeCxdBus(0x65, 0x6C, 0x64)));
+
+    private static It930xDevice Open(FakeIt930xPort port, string name, FakeClock clock) =>
+        It930xDevice.Acquire(name, () => (port.Open(), Pe), clock.Sleep, () => clock.Now, () => It930xFirmware.Code);
+
+    private static It930xTuner Tuner(FakeIt930xPort port, string name, FakeClock clock, int receiver = 0) =>
+        new($"test {receiver}", receiver, () => Open(port, name, clock), () => It930xDevice.CloseIfIdle(name, TimeSpan.Zero));
+
+    private static List<string> Lines(string port) => [.. Log.Recent.Snapshot().Select(line => line.Text).Where(text => text.Contains(port))];
+
+    private static List<string> Snapshot(FakeIt930x usb)
+    {
+        lock (usb.Log) return [.. usb.Log];
+    }
+
+    /// <summary>
+    /// **開いたままの機材のファームウェアが止まっていたら (スリープからの復帰で初期化された)、1 回の選局の中で開き直して選局し直す。**
+    /// 選局の I2C が失敗したら QUERYINFO で確かめ、止まっていれば機材を返す。止まった機材を閉じるときは、入力を閉じて電源を切るだけで受信機には書かない
+    /// </summary>
+    [Test]
+    public async Task ファームウェアが止まっていたら_1_回の選局の中で開き直して選局する()
+    {
+        var port = Port();
+        var tuner = Tuner(port, "22-1", new FakeClock());
+        try
+        {
+            tuner.Tune(ChannelTable.Parse("T27")!);
+            var before = tuner.Device!;
+            var old = port.Last;
+            old.PowerLoss();
+            tuner.Tune(ChannelTable.Parse("T27")!);
+
+            await Assert.That(tuner.Tuned).IsTrue();
+            await Assert.That(port.Opens).IsEqualTo(2);
+            await Assert.That(before.Lost).IsTrue();
+            await Assert.That(before.Closed).IsTrue();
+            await Assert.That(tuner.Device).IsNotSameReferenceAs(before);
+            var log = Snapshot(old);
+            // 選局の I2C に状態 0xFF が返り、QUERYINFO で確かめる (0 が返る)
+            var failed = log.FindIndex(line => line.StartsWith("0xFF 0x002", StringComparison.Ordinal));
+            var check = log.LastIndexOf("QUERYINFO");
+            await Assert.That(failed).IsGreaterThan(-1);
+            await Assert.That(check).IsGreaterThan(failed);
+            // 閉じるときは入力を閉じ、受信機 (I2C) には書かずに電源を切る
+            var closing = log.Skip(check + 1).ToList();
+            await Assert.That(closing.Take(7)).IsEquivalentTo(new[] { "W DA4C=00", "W DA4D=00", "W DA4E=00", "W DA4F=00", "W DA50=00", "W DA1D=01", "W DA1D=00" });
+            await Assert.That(closing.Any(line => line.StartsWith("I2C", StringComparison.Ordinal) || line.StartsWith("0xFF", StringComparison.Ordinal))).IsFalse();
+            await Assert.That(closing[^1]).IsEqualTo("W D8C3=01");
+            await Assert.That(old.Disposed).IsTrue();
+            // 開き直した機材は、ファームウェアを読み込み直して起動した
+            var reopened = Snapshot(port.Last);
+            await Assert.That(reopened).Contains("BOOT");
+            await Assert.That(reopened.Any(line => line.StartsWith("SCATTER", StringComparison.Ordinal))).IsTrue();
+            var lines = Lines("22-1");
+            await Assert.That(lines.Any(text => text.Contains("ファームウェアが止まっています (開いたときのバージョン 1.4.0.0。QUERYINFO のバージョンが 0 です)"))).IsTrue();
+        }
+        finally
+        {
+            tuner.Dispose();
+        }
+    }
+
+    /// <summary>**止まった機材を閉じるとき、入力を閉じられなければ、ほかには何も書かない** (電源を切る書き込みも送らない)</summary>
+    [Test]
+    public async Task ファームウェアが止まった機材の入力を閉じられなければ_ほかには何も書かずに閉じる()
+    {
+        var port = Port();
+        var tuner = Tuner(port, "22-2", new FakeClock());
+        try
+        {
+            tuner.Tune(ChannelTable.Parse("T27")!);
+            var old = port.Last;
+            old.PowerLoss();
+            // 入力 0 を閉じる書き込みに応答しない
+            old.OnNote = line =>
+            {
+                if (line == "W DA4C=00") old.Silent = 1;
+            };
+            tuner.Tune(ChannelTable.Parse("T27")!);
+            await Assert.That(tuner.Tuned).IsTrue();
+            var log = Snapshot(old);
+            var tried = log.LastIndexOf("W DA4C=00");
+            await Assert.That(tried).IsGreaterThan(log.LastIndexOf("QUERYINFO"));
+            await Assert.That(log.Skip(tried + 1).Any(line => line.StartsWith('W') || line.StartsWith("I2C", StringComparison.Ordinal))).IsFalse();
+            await Assert.That(Lines("22-2").Any(text => text.Contains("TS の入力も閉じられなかったので、ほかには何も書かずに閉じます"))).IsTrue();
+        }
+        finally
+        {
+            tuner.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// **コマンドが一時的に時間切れになっても、ファームウェアが動いていれば開き直さない。** その受信機の失敗のままにし、ほかの受信機は流し続ける。
+    /// 遅れて届いた応答は、QUERYINFO の前に捨てる
+    /// </summary>
+    [Test]
+    public async Task 一時的な時間切れでもファームウェアが動いていれば開き直さず_ほかの受信機は流し続ける()
+    {
+        byte[] packet = [It930xBridge.SyncBytes[0], 0x01, 0x00, 0x10, .. new byte[184]];
+        var port = Port();
+        port.TsSource = () => packet;
+        port.Prepare = usb => usb.KeepLate = true;
+        var clock = new FakeClock();
+        var streaming = Tuner(port, "22-3", clock);
+        var other = Tuner(port, "22-3", clock, 1);
+        try
+        {
+            streaming.Tune(ChannelTable.Parse("T27")!);
+            var usb = port.Last;
+            // 受信機 1 の最初の I2C に応答しない (応答は次の読み出しで遅れて届く)
+            var armed = 1;
+            usb.OnNote = line =>
+            {
+                if (line.StartsWith("I2C", StringComparison.Ordinal) && Interlocked.Exchange(ref armed, 0) == 1) usb.Silent = 1;
+            };
+            var error = Assert.Throws<IOException>(() => other.Tune(ChannelTable.Parse("T22")!));
+            await Assert.That(error.Message).Contains("応答がありません");
+            await Assert.That(port.Opens).IsEqualTo(1);
+            await Assert.That(streaming.Device!.Faulted).IsFalse();
+            // I2C の時間切れのあとに QUERYINFO で確かめた
+            var log = Snapshot(usb);
+            await Assert.That(log.LastIndexOf("QUERYINFO")).IsGreaterThan(log.FindIndex(line => line.StartsWith("I2C", StringComparison.Ordinal)));
+            // 流している受信機の TS は届き続ける (終わっていれば 0 が返る)
+            var buffer = new byte[188 * 4];
+            var got = 0;
+            while (got < buffer.Length)
+            {
+                var read = streaming.Output.Read(buffer, got, buffer.Length - got);
+                await Assert.That(read).IsGreaterThan(0);
+                got += read;
+            }
+            await Assert.That(streaming.Tuned).IsTrue();
+            // 次の選局は同じ機材のまま通る
+            other.Tune(ChannelTable.Parse("T22")!);
+            await Assert.That(port.Opens).IsEqualTo(1);
+        }
+        finally
+        {
+            streaming.Dispose();
+            other.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// **ファームウェアが止まっていて開き直しても起動しなければ、1 回の選局で開くのは 1 回 (USB を開き直してのやり直しを含めて 2 回) だけ。**
+    /// そのあとの数秒は開き直さずに、前の失敗を返す (電源のオン/オフを続けない)
+    /// </summary>
+    [Test]
+    // 断る期限と止まった時刻はプロセスで 1 つの表にあり、ファームウェアが止まったと確かめた機材は、自分の時計で期限を過ぎたほかのポートの項目を消す。
+    // 偽の時計はテストごとに進み方が違うので、並べて流すと、ほかのテストがこのテストの期限を消すことがある。ほかのテストと並べない
+    [NotInParallel]
+    public async Task 開き直しても起動しなければ_1_回の選局で開くのは_1_回で_しばらくは開き直さない()
+    {
+        var port = Port();
+        var clock = new FakeClock();
+        var tuner = Tuner(port, "22-4", clock);
+        try
+        {
+            tuner.Tune(ChannelTable.Parse("T27")!);
+            port.Last.PowerLoss();
+            port.Prepare = usb => usb.BootFails = true;
+            var error = Assert.Throws<It930xException>(() => tuner.Tune(ChannelTable.Parse("T27")!));
+            await Assert.That(error.Message).Contains("起動しませんでした");
+            // 最初に開いたものと、開き直した 1 回 (USB を開き直してのやり直しで 2 つ)
+            await Assert.That(port.Opens).IsEqualTo(3);
+            await Assert.That(port[1].Disposed).IsTrue();
+            await Assert.That(port[2].Disposed).IsTrue();
+
+            var held = Assert.Throws<IOException>(() => tuner.Tune(ChannelTable.Parse("T27")!));
+            await Assert.That(held.Message).Contains($"{It930xDevice.OpenFailureHoldMs / 1000} 秒は開き直しません");
+            await Assert.That(port.Opens).IsEqualTo(3);
+
+            clock.Sleep(It930xDevice.OpenFailureHoldMs);
+            Assert.Throws<It930xException>(() => tuner.Tune(ChannelTable.Parse("T27")!));
+            await Assert.That(port.Opens).IsEqualTo(5);
+        }
+        finally
+        {
+            tuner.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// **開くときに EP 0x81 に残っている応答は、最初のコマンドの前に捨てる。** 前のハンドルの応答 (データの無い 5 バイト) を、QUERYINFO の応答と取り違えない
+    /// </summary>
+    [Test]
+    public async Task 開くときに残っている応答は最初のコマンドの前に捨てる()
+    {
+        var port = Port();
+        port.Prepare = usb =>
+        {
+            byte[] stale = [0x04, 0x05, 0xFF, 0x00, 0x00];
+            var checksum = FakeIt930x.Sum(stale.AsSpan(1, 2));
+            stale[^2] = (byte)(checksum >> 8);
+            stale[^1] = (byte)checksum;
+            usb.Late(stale);
+        };
+        var device = Open(port, "22-5", new FakeClock());
+        try
+        {
+            await Assert.That(port.Opens).IsEqualTo(1);
+            await Assert.That(device.Faulted).IsFalse();
+        }
+        finally
+        {
+            device.Release();
+            It930xDevice.CloseIfIdle("22-5", TimeSpan.Zero);
+        }
+    }
+
+    /// <summary>
+    /// **開く途中でブリッジのコマンドが失敗したら、USB を閉じて開き直し、1 回だけやり直す。** やり直すときは、最初のコマンドの前に EP 0x02 と EP 0x81 のストールをクリアする。
+    /// REBOOT は送らない
+    /// </summary>
+    [Test]
+    public async Task 開く途中でコマンドが失敗したら_USB_から開き直して_1_回だけやり直す()
+    {
+        var port = Port();
+        // 1 つ目の偽物は、次の段の I2C の設定の最初の書き込みに状態 0xFF を返す (#3522 の「コマンド 0x0001、状態 0xFF」)
+        port.Prepare = usb =>
+        {
+            if (port.Opens > 0) return;
+            usb.OnNote = line =>
+            {
+                if (line == "W F6A7=07") usb.StatusNext = 0xFF;
+            };
+        };
+        var clock = new FakeClock();
+        var device = Open(port, "22-6", clock);
+        try
+        {
+            await Assert.That(port.Opens).IsEqualTo(2);
+            await Assert.That(port[0].Disposed).IsTrue();
+            await Assert.That(Snapshot(port[0])).DoesNotContain("CLEAR_HALT 02");
+            var log = Snapshot(port[1]);
+            await Assert.That(log.Take(3)).IsEquivalentTo(new[] { "CLEAR_HALT 02", "CLEAR_HALT 81", "QUERYINFO" });
+            await Assert.That(log).DoesNotContain("REBOOT");
+            await Assert.That(clock.Sleeps).Contains(It930xDevice.OpenRetryWaitMs);
+            await Assert.That(Lines("22-6").Any(text => text.Contains("コマンド 0x0001") && text.Contains("状態 0xFF") && text.Contains("USB から開き直してもう一度試します"))).IsTrue();
+        }
+        finally
+        {
+            device.Release();
+            It930xDevice.CloseIfIdle("22-6", TimeSpan.Zero);
+        }
+    }
+
+    [Test]
+    public async Task やり直しても開けなければ_開くのは_2_回で_どちらの_USB_も閉じる()
+    {
+        var port = Port();
+        port.Prepare = usb => usb.OnNote = line =>
+        {
+            if (line == "W F6A7=07") usb.StatusNext = 0xFF;
+        };
+        var error = Assert.Throws<It930xException>(() => Open(port, "22-7", new FakeClock()));
+        await Assert.That(error.Message).Contains("状態 0xFF");
+        await Assert.That(port.Opens).IsEqualTo(2);
+        await Assert.That(port[0].Disposed).IsTrue();
+        await Assert.That(port[1].Disposed).IsTrue();
+    }
+
+    /// <summary>
+    /// **開き直した機材のファームウェアが、前に止まってから 30 秒のうちにまた止まったら、開き直さずに断る。** 30 秒たてば開き直す
+    /// </summary>
+    [Test]
+    // 断る期限と止まった時刻を、ほかのテストが自分の時計で消さないように並べない (開き直しても起動しなければ〜 と同じ)
+    [NotInParallel]
+    public async Task ファームウェアが_30_秒のうちにまた止まったら開き直さない()
+    {
+        var port = Port();
+        var clock = new FakeClock();
+        var tuner = Tuner(port, "22-8", clock);
+        try
+        {
+            tuner.Tune(ChannelTable.Parse("T27")!);
+            port.Last.PowerLoss();
+            tuner.Tune(ChannelTable.Parse("T27")!);
+            await Assert.That(port.Opens).IsEqualTo(2);
+
+            port.Last.PowerLoss();
+            var error = Assert.Throws<IOException>(() => tuner.Tune(ChannelTable.Parse("T27")!));
+            await Assert.That(error.Message).Contains("また止まりました");
+            await Assert.That(error.Message).Contains("エージェントを再起動するか、PC の電源を入れ直してください");
+            await Assert.That(port.Opens).IsEqualTo(2);
+
+            clock.Sleep(It930xDevice.LostReopenWindowMs);
+            tuner.Tune(ChannelTable.Parse("T27")!);
+            await Assert.That(tuner.Tuned).IsTrue();
+            await Assert.That(port.Opens).IsEqualTo(3);
+
+            // 開き直してから 5 秒でまた止まっても、開き直すのは前に開き直してから 30 秒たってから
+            clock.Sleep(5000);
+            port.Last.PowerLoss();
+            Assert.Throws<IOException>(() => tuner.Tune(ChannelTable.Parse("T27")!));
+            await Assert.That(port.Opens).IsEqualTo(3);
+            clock.Sleep(It930xDevice.LostReopenWindowMs);
+            tuner.Tune(ChannelTable.Parse("T27")!);
+            await Assert.That(port.Opens).IsEqualTo(4);
+        }
+        finally
+        {
+            tuner.Dispose();
+        }
+    }
+
+    /// <summary>**閉じた機材のチューナーから信号や TMCC を読んでも、例外にせずに空を返す** (閉じた USB の ObjectDisposedException を外に出さない)</summary>
+    [Test]
+    public async Task 閉じた機材のチューナーの読み値は例外にしない()
+    {
+        var port = Port();
+        var tuner = Tuner(port, "22-9", new FakeClock());
+        tuner.Tune(ChannelTable.Parse("T27")!);
+        It930xDevice.CloseAll(name => name == "22-9");
+        await Assert.That(tuner.Signal()).IsNull();
+        await Assert.That(tuner.SatelliteStreams()).IsNull();
+        await Assert.That(tuner.Notes()).IsEmpty();
+        await Assert.That(tuner.Diagnose()).IsEmpty();
+        tuner.Dispose();
+    }
+
+    /// <summary>CPU の復帰遅延の上限を記録し、取り下げをテストの時計で進める機材を開く</summary>
+    private static It930xDevice Open(FakeIt930x usb, string port, FakeClock clock, StepClock latency, List<(bool On, bool UsbClosed)> calls, It930xModel? model = null)
+    {
+        var device = It930xDevice.Acquire(port, () => (usb, model ?? Pe), clock.Sleep, () => clock.Now, () => It930xFirmware.Code,
+            latency: on => calls.Add((on, usb.Disposed)));
+        device.LatencyClock = latency;
+        return device;
+    }
+
+    [Test]
+    [Arguments(0x024E)]
+    [Arguments(0x084E)]
+    public async Task 受信を始めたら上限を要求し_機材を閉じると取り下げる(int product)
+    {
+        var port = $"9-latency-{product:X4}";
+        var model = It930x.Find(0x0511, product)!;
+        var (usb, _, _) = Fake();
+        var clock = new FakeClock();
+        var latency = new StepClock();
+        var calls = new List<(bool On, bool UsbClosed)>();
+        var device = Open(usb, port, clock, latency, calls, model);
+        try
+        {
+            _ = Stream(device, 0);
+            await Assert.That(calls).IsEquivalentTo(new[] { (true, false) });
+            _ = Stream(device, 1);
+            device.Detach(1);
+            device.Detach(0);
+            await Assert.That(calls).IsEquivalentTo(new[] { (true, false) });
+        }
+        finally
+        {
+            device.Release();
+            It930xDevice.CloseIfIdle(port, TimeSpan.Zero);
+        }
+        await Assert.That(calls).IsEquivalentTo(new[] { (true, false), (false, true) });
+        // 閉じるときに待っていた取り下げはやめる (あとから 2 回目を取り下げない)
+        latency.Advance(TimeSpan.FromMinutes(1));
+        await Assert.That(calls).IsEquivalentTo(new[] { (true, false), (false, true) });
+    }
+
+    [Test]
+    public async Task TS_を流していない機材では上限を要求しない()
+    {
+        const string port = "9-latency-idle";
+        var (usb, _, _) = Fake();
+        var clock = new FakeClock();
+        var latency = new StepClock();
+        var calls = new List<(bool On, bool UsbClosed)>();
+        // カードだけを使うときも機材は開いたままになるが、TS は流れない
+        var device = Open(usb, port, clock, latency, calls);
+        try
+        {
+            latency.Advance(TimeSpan.FromMinutes(1));
+            await Assert.That(calls).IsEmpty();
+        }
+        finally
+        {
+            device.Release();
+            It930xDevice.CloseIfIdle(port, TimeSpan.Zero);
+        }
+        await Assert.That(calls).IsEmpty();
+    }
+
+    [Test]
+    public async Task 最後の_TS_が終わって_30_秒たつと_機材を開いたままでも上限を取り下げる()
+    {
+        const string port = "9-latency-grace";
+        var (usb, _, _) = Fake();
+        var clock = new FakeClock();
+        var latency = new StepClock();
+        var calls = new List<(bool On, bool UsbClosed)>();
+        var device = Open(usb, port, clock, latency, calls);
+        try
+        {
+            _ = Stream(device, 0);
+            _ = Stream(device, 1);
+            // 最後の受信機が終わるまでは取り下げない
+            device.Detach(0);
+            latency.Advance(TimeSpan.FromMinutes(1));
+            await Assert.That(calls).IsEquivalentTo(new[] { (true, false) });
+            device.Detach(1);
+            latency.Advance(TimeSpan.FromSeconds(29));
+            await Assert.That(calls).IsEquivalentTo(new[] { (true, false) });
+            latency.Advance(TimeSpan.FromSeconds(1));
+            // 機材はカードのために開いたまま (usb.Disposed は false) でも取り下げる
+            await Assert.That(calls).IsEquivalentTo(new[] { (true, false), (false, false) });
+        }
+        finally
+        {
+            device.Release();
+            It930xDevice.CloseIfIdle(port, TimeSpan.Zero);
+        }
+        latency.Advance(TimeSpan.FromMinutes(1));
+        await Assert.That(calls).IsEquivalentTo(new[] { (true, false), (false, false) });
+    }
+
+    [Test]
+    public async Task 取り下げを待つ間に流し直すと_要求を残したまま新しい_30_秒を数える()
+    {
+        const string port = "9-latency-restart";
+        var (usb, _, _) = Fake();
+        var clock = new FakeClock();
+        var latency = new StepClock();
+        var calls = new List<(bool On, bool UsbClosed)>();
+        var device = Open(usb, port, clock, latency, calls);
+        try
+        {
+            _ = Stream(device, 0);
+            device.Detach(0);
+            latency.Advance(TimeSpan.FromSeconds(10));
+            _ = Stream(device, 0);
+            // 前の 30 秒が来ても取り下げない
+            latency.Advance(TimeSpan.FromSeconds(20));
+            await Assert.That(calls).IsEquivalentTo(new[] { (true, false) });
+            device.Detach(0);
+            latency.Advance(TimeSpan.FromSeconds(29));
+            await Assert.That(calls).IsEquivalentTo(new[] { (true, false) });
+            latency.Advance(TimeSpan.FromSeconds(1));
+            await Assert.That(calls).IsEquivalentTo(new[] { (true, false), (false, false) });
+        }
+        finally
+        {
+            device.Release();
+            It930xDevice.CloseIfIdle(port, TimeSpan.Zero);
+        }
+        await Assert.That(calls).IsEquivalentTo(new[] { (true, false), (false, false) });
+    }
+
+    [Test]
+    public async Task 上限を要求したあとに例外が出ても_30_秒後に要求を取り下げる()
+    {
+        const string port = "9-latency-fault";
+        var (usb, _, _) = Fake();
+        var clock = new FakeClock();
+        var latency = new StepClock();
+        var requested = false;
+        var device = It930xDevice.Acquire(port, () => (usb, Pe), clock.Sleep, () => clock.Now, () => It930xFirmware.Code,
+            latency: on =>
+            {
+                requested = on;
+                if (on) throw new IOException("ログを書けませんでした");
+            });
+        device.LatencyClock = latency;
+        try
+        {
+            Assert.Throws<IOException>(() => Stream(device, 0));
+            await Assert.That(requested).IsTrue();
+            latency.Advance(TimeSpan.FromSeconds(30));
+            await Assert.That(requested).IsFalse();
+        }
+        finally
+        {
+            device.Release();
+            It930xDevice.CloseIfIdle(port, TimeSpan.Zero);
+        }
+        await Assert.That(requested).IsFalse();
     }
 }

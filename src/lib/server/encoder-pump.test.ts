@@ -13,7 +13,7 @@ import { eq } from "drizzle-orm";
  * failed にして後ろを進めることを確かめる。
  *
  * DB の置き場は一時ファイルへ。環境変数ではなく設定そのものを書き換える
- * (config は読み込み時に 1 度だけ環境変数を読むため。files.test.ts と同じ理由)。
+ * (`config` は読み込んだときに 1 度だけ環境変数を読むため)。
  *
  * 録画には元の TS を持たせない。上限未満のジョブは取り出されて runJob へ進むが、元にできる
  * ファイルが無いので ffmpeg を起動する前に failed になる。テストで本物の
@@ -21,12 +21,18 @@ import { eq } from "drizzle-orm";
  */
 const { config } = await import("./config");
 config.dbPath = join(mkdtempSync(join(tmpdir(), "denpa-encpump-")), "denpa.db");
-config.encodeMaxAttempts = 5;
 
 const { orm } = await import("./db");
 const { encodeJobs, recordings } = await import("./schema");
-const { cancel, isCanceling, pump, requeueOrphanedJobs } =
-  await import("./encoder");
+const {
+  cancel,
+  ENCODE_MAX_ATTEMPTS,
+  isCanceling,
+  nextQueuedJob,
+  pendingEncodes,
+  pump,
+  requeueOrphanedJobs,
+} = await import("./encoder");
 
 const now = Date.now();
 
@@ -65,20 +71,20 @@ function job(jobId: number): { state: string; attempts: number } {
 
 test("上限を超えたジョブは取り出さずに failed にする", () => {
   reset();
-  const jobId = seedJob(config.encodeMaxAttempts); // ちょうど上限 (>=)
+  const jobId = seedJob(ENCODE_MAX_ATTEMPTS); // ちょうど上限 (>=)
   pump();
   const after = job(jobId);
   expect(after.state).toBe("failed");
   // 取り出していないので attempts は増えない (増えていれば動かしている)
-  expect(after.attempts).toBe(config.encodeMaxAttempts);
+  expect(after.attempts).toBe(ENCODE_MAX_ATTEMPTS);
 });
 
 test("上限未満のジョブは普通に取り出す (attempts が増える)", () => {
   reset();
-  const jobId = seedJob(config.encodeMaxAttempts - 1);
+  const jobId = seedJob(ENCODE_MAX_ATTEMPTS - 1);
   pump();
   // 取り出すと attempts+1。上限の分岐で切り捨てていないことを確かめる
-  expect(job(jobId).attempts).toBe(config.encodeMaxAttempts);
+  expect(job(jobId).attempts).toBe(ENCODE_MAX_ATTEMPTS);
 });
 
 /*
@@ -137,4 +143,83 @@ test("落ちた時点で動いていたジョブは、前の回の進み具合�
     log: "",
     started_at: null,
   });
+});
+
+/*
+ * **待っているジョブがあるうちは、スリープさせない** (`power.ts` が見る数)。
+ * 録り終えて待ち行列に入れてから次の `pump` が動かすまでの間に定期チェックが来ると、走っているジョブが 0 本なので
+ * スリープの抑止が外れ、エンコードが始まる前に PC がスリープした (issue #3440)
+ */
+test("残っているエンコードの本数には、待ち行列で待っているジョブも入る", async () => {
+  reset();
+  expect(pendingEncodes()).toBe(0);
+  const jobId = seedJob(0);
+  expect(pendingEncodes()).toBe(1);
+  await cancel(jobId);
+  // 終わったジョブ (中止・失敗・完了) は数えない
+  expect(pendingEncodes()).toBe(0);
+});
+
+/*
+ * **空き待ちで飛ばしたジョブの録画は、ほかのジョブも飛ばす** (`pump` の `skipped`)。
+ * 同じ録画のジョブを先に始めると、飛ばしたジョブを追い越して同じ元の TS を読むため
+ */
+test("飛ばした録画のジョブは取り出さず、次の録画のジョブを返す", () => {
+  reset();
+  orm()
+    .insert(recordings)
+    .values({
+      id: 2,
+      service_id: 1,
+      name: "次の番組",
+      start_at: now,
+      end_at: now,
+      created_at: now,
+      updated_at: now,
+    })
+    .run();
+  const first = seedJob(0);
+  seedJob(0);
+  const other = orm()
+    .insert(encodeJobs)
+    .values({ recording_id: 2, state: "queued", attempts: 0, created_at: now })
+    .returning({ id: encodeJobs.id })
+    .get()!.id;
+  expect(nextQueuedJob()?.id).toBe(first);
+  expect(nextQueuedJob([1])?.id).toBe(other);
+  expect(nextQueuedJob([1, 2])).toBeUndefined();
+});
+
+/*
+ * **録画のエンコードを始められない回も、CM 検出のジョブは始める** (`pump` の `cmOnly`)。
+ * CM 検出は GPU を使わないので、ライブのある GPU を避けて飛ばした録画の後ろで待たせない
+ */
+test("CM 検出のジョブだけを見るときは、飛ばしていない録画のエンコードより後ろの CM 検出のジョブを返す", () => {
+  reset();
+  orm()
+    .insert(recordings)
+    .values({
+      id: 2,
+      service_id: 1,
+      name: "CM を探し直す番組",
+      start_at: now,
+      end_at: now,
+      created_at: now,
+      updated_at: now,
+    })
+    .run();
+  const encode = seedJob(0);
+  const cm = orm()
+    .insert(encodeJobs)
+    .values({
+      recording_id: 2,
+      kind: "cm",
+      state: "queued",
+      attempts: 0,
+      created_at: now,
+    })
+    .returning({ id: encodeJobs.id })
+    .get()!.id;
+  expect(nextQueuedJob()?.id).toBe(encode);
+  expect(nextQueuedJob([], true)?.id).toBe(cm);
 });

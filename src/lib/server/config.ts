@@ -2,13 +2,14 @@
  * 動かすときに決めるもの。
  *
  * **環境変数にするのは、外から差し替える理由があるものだけ。**
- * 相手の場所 (チューナーエージェント・ffmpeg・置き場) と、間隔やマージンのように
- * テストで詰めたいもの。それ以外はここに直に書く。**画面から変えたいものは設定画面** (settings.ts)。
+ * 相手の場所 (チューナーエージェント・ffmpeg・置き場) や、録画のマージンのように
+ * テストで詰めたいもの。それ以外はここか使う所に直に書く。**画面から変えたいものは設定画面** (settings.ts)。
  */
 
 import { dirname, join } from "node:path";
 
 import type { VideoCodec } from "../types";
+import { readLibraryFile, selectable } from "./library-file";
 
 function str(key: string, fallback: string): string {
   const v = process.env[key];
@@ -66,6 +67,15 @@ function num(
   return parseNum(key, process.env[key], fallback, range);
 }
 
+/** 数を書く変数を読む。空か空白だけなら null (書いていない) */
+function optionalNum(
+  key: string,
+  range?: { min?: number; integer?: boolean },
+): number | null {
+  const n = parseNum(key, process.env[key], Number.NaN, range);
+  return Number.isNaN(n) ? null : n;
+}
+
 function bool(key: string, fallback: boolean): boolean {
   return parseBool(key, process.env[key], fallback);
 }
@@ -82,6 +92,20 @@ const dataDir = dirname(dbPath);
  * エージェントも同じ変数で元の TS の置き場を決める (掛かったままの TS を後から復号するため)
  */
 const mediaDir = str("MEDIA_DIR", "/media");
+/** インストーラが決めた保存先 */
+const installedEncodedDir = str("ENCODED_DIR", join(mediaDir, "encoded"));
+
+/**
+ * 設定から選んだ保存先 (`library.json` の `path`)。Windows・Mac・Android のほかと、選んでいなければ null。
+ * **読めない `library.json` は例外にする** (起動をやめる。`library-file.ts`)
+ */
+export function chosenEncodedDir(
+  dir: string = dataDir,
+  platform: string = process.platform,
+): string | null {
+  if (!selectable(platform)) return null;
+  return readLibraryFile(join(dir, "library.json"))?.path ?? null;
+}
 
 export const config = {
   /**
@@ -131,12 +155,20 @@ export const config = {
   },
 
   dbPath,
-  /** DB と並べて置くもの。局ロゴと CM 検出のために覚えたロゴ (`logos/`)、別の機械へ移すときの作業場所 (`transfer/`)、ニコニコとの連携の鍵 (`niconico.key`)、エージェントと組むための鍵と証明書 (`tls/`) */
+  /**
+   * DB と並べて置くもの。局ロゴと CM 検出のために覚えたロゴ (`logos/`)、別の機械へ移すときの作業場所 (`transfer/`)、ニコニコとの連携の鍵 (`niconico.key`)、
+   * エージェントと組むための鍵と証明書 (`tls/`)、正常に止まった印 (`clean-stop`。encode-memory.ts)、Mac をスリープから起こす予約の時刻 (`wake-at`。power.ts)
+   */
   dataDir,
   /** 元の TS の置き場。エンコード後は (元の TS を残す設定でなければ) 消える作業領域 */
   rawDir: str("RAW_DIR", join(mediaDir, "raw")),
-  /** エンコード済みの置き場。プレイヤーにはここのファイルを配る */
-  encodedDir: str("ENCODED_DIR", join(mediaDir, "encoded")),
+  /**
+   * エンコード済みの置き場。プレイヤーにはここのファイルを配る。
+   * **Windows・Mac・Android で保存先を設定から選んでいれば、`library.json` (DB の隣) の場所が勝つ** (`storage.ts`)。起動のときに 1 度だけ決める
+   */
+  encodedDir: chosenEncodedDir() ?? installedEncodedDir,
+  /** インストーラが決めた最初の保存先 (`ENCODED_DIR`)。設定の「保存先」の「この PC (最初の場所)」 */
+  defaultEncodedDir: installedEncodedDir,
   /**
    * **ほかのソフトで録った TS を取り込んでよいフォルダ** (`ts-import.ts`)。区切りは OS のパスの区切り (Linux と Mac は `:`、Windows は `;`)。
    * 画面から指せるのはこの下だけで、空なら取り込みは使えない。サーバが読めるどこでも画面から読めてしまわないよう、立てる人が決める
@@ -155,19 +187,16 @@ export const config = {
    * Mac と Windows はインストーラが、Android はアプリが配布物の中を指す。無ければ 404 を返し、画面は端末の字で描く
    */
   fontDir: str("FONT_DIR", "/usr/share/denpa-font"),
-  /** 録ったあとのエンコードを同時に走らせる本数。**ジョブではなく ffmpeg の本数で数える** (コーデックごとに 1 本。`encode-slots.ts`) */
-  encodeConcurrency: num("ENCODE_CONCURRENCY", 2, { min: 1, integer: true }),
+  /**
+   * **録ったあとのエンコードを同時に走らせる本数の上限** (ffmpeg の本数。コーデックごとに 1 本。`encode-slots.ts`)。本数は測った値から出し
+   * (`encode-room.recordLimit`)、書いてあればその本数以下にする (ほかのソフトに CPU を残したいとき)。書かなければ上限なし (null)
+   */
+  encodeConcurrency: optionalNum("ENCODE_CONCURRENCY", {
+    min: 1,
+    integer: true,
+  }),
   /** 先頭が壊れていて初期化に失敗したときに先頭を捨てて再試行する秒数 */
   encodeRetrySeek: 0.2,
-  /**
-   * 1 つのエンコードを何回まで試すか。**毒ジョブでキューを止めないため。**
-   *
-   * プロセスごと落とすジョブ (メモリ超過など) は、再起動のたびに running→queued
-   * へ戻され、id 順なので毎回先頭に来てキューを塞ぎ続ける。取り出すたびに
-   * attempts を数えていて、ここを超えたら諦めて failed にし、後ろを進める。
-   * 数えるのはジョブのやり直しだけで、1 回の実行の中の ffmpeg の起こし直し (GPU → ソフトウェア・先頭を捨てる再試行) は数えない
-   */
-  encodeMaxAttempts: num("ENCODE_MAX_ATTEMPTS", 5, { min: 1, integer: true }),
   ffprobe: str("FFPROBE", "/usr/local/bin/ffprobe"),
   /**
    * GPU のデバイスを探すパターン (最後の段に `*`)。当たったデバイスを全部試して、VA-API が
@@ -198,8 +227,6 @@ export const config = {
    * `denpa.env` に書いても効かない
    */
   mediacodecEncoders: str("MEDIACODEC_ENCODERS", ""),
-  /** GPU の試しのエンコード 1 本に待つ上限 (ms)。ドライバが固まっても起動が止まらないように */
-  hwProbeTimeout: num("HW_PROBE_TIMEOUT", 20000, { min: 1 }),
 
   /** 録画エンコードの初期コーデック。設定画面で変えられる */
   encodeCodec: "av1" as VideoCodec,
@@ -246,65 +273,11 @@ export const config = {
    * テストでは偽物を指す
    */
   hubUrl: str("DENPA_HUB", "https://dh.doany.io").replace(/\/+$/, ""),
-  /** 新しいバージョンを見に行く間隔 (ms)。認証なしの GitHub API は 1 時間に 60 回まで */
-  updateCheckInterval: num("UPDATE_CHECK_INTERVAL", 60 * MIN, { min: 1 }),
 
   /** 録画の前後マージン (ms)。放送時刻のズレを吸収する */
   startMargin: num("START_MARGIN", 10 * SEC, { min: 0 }),
   endMargin: num("END_MARGIN", 15 * SEC, { min: 0 }),
 
-  /**
-   * 番組表を取得する間隔。**この周期で「取得し直す局」を選び直す。**
-   *
-   * チューナーが空いていれば空いているだけ並列に回すので、周期を短くしても
-   * 取り合いにはならない
-   */
-  epgCollectInterval: num("EPG_COLLECT_INTERVAL", 30 * MIN, { min: 1 }),
-  /** 同じチャンネルを取得し直すまでの間。番組表は当日ぶんが直前まで書き換わる */
-  epgChannelInterval: num("EPG_CHANNEL_INTERVAL", 6 * 60 * MIN, { min: 0 }),
-  /**
-   * 取得した直後は、どれだけ薄く見えても取得し直さない下限。EIT が 1 件も来ない
-   * CS の局を 30 分ごとに選び続けないため。**使えなかった回は数えない**
-   * (`collectChannel`)。経緯は docs/data.md
-   */
-  epgChannelRetry: num("EPG_CHANNEL_RETRY", 2 * 60 * MIN, { min: 0 }),
-  /**
-   * 1 チャンネルを開いておく上限。
-   *
-   * EIT は「自分がどこまであるか」をセクションの中で言っているので、普通は
-   * 揃った時点で閉じる (`packages/arib/src/eit.ts` の ScheduleProgress)。ここまで待つのは
-   * 電波が弱くて欠けが埋まらないときだけ。
-   *
-   * **5 分では足りない。** 先の日ぶんのセクションは流れてくる間隔が長いので、5 分の間に
-   * 一度も回ってこないことがある
-   */
-  epgChannelTimeout: num("EPG_CHANNEL_TIMEOUT", 10 * MIN, { min: 1 }),
-  /**
-   * 衛星の全局ぶんを 1 中継で読むとき (BS の初回と CS。`epg-collect.firstSweeps`・`networkSweeps`)、
-   * **新しい局が出てこなくなってからこれだけ待って**閉じる。局ごとに
-   * 流れてくる順はばらばらで、見かけた局が揃っただけでは来ていない局を置いていく
-   */
-  epgSweepSettle: num("EPG_SWEEP_SETTLE", MIN, { min: 0 }),
-  /**
-   * 番組表がこの先まで埋まっていない局は、周期を待たずに取得し直す。
-   *
-   * スキャンの直後や初回起動では全部が空なので、ここで先に埋まる
-   */
-  epgMinCoverage: num("EPG_MIN_COVERAGE", 3 * 24 * 60 * MIN, { min: 0 }),
-  /**
-   * 条件から外れた予約を引っ込めなくなる、放送開始までの余裕 (番組表は直前まで
-   * 書き換わるので、余分に録るほうが安い)。**ルールごと消された/止められたぶんには
-   * 効かない** (`rules.applyRules`)。経緯は docs/data.md
-   */
-  ruleRetractGrace: num("RULE_RETRACT_GRACE", 60 * MIN, { min: 0 }),
-  /** 局の一覧をエージェントから取り直す間隔。スキャンの結果はここで届く */
-  channelSyncInterval: num("CHANNEL_SYNC_INTERVAL", 1 * MIN, { min: 1 }),
-  /**
-   * 続けて見かけなかった局の持ち物 (番組表・まだ始めていない予約) を片付けるまでの間。
-   * **1 回見かけなかっただけでは片付けない** (欠けた一覧で現役の予約が 44 件消えた。
-   * `epg.forgetMissing`、docs/data.md)
-   */
-  serviceForgetAfter: num("SERVICE_FORGET_AFTER", 30 * MIN, { min: 0 }),
   /**
    * 止められたとき、録画が終わるまで待つ上限。
    *
@@ -312,9 +285,6 @@ export const config = {
    * docker compose の stop_grace_period・Mac の plist の ExitTimeOut (install.sh) をこれ以上にしておくこと** (runtime.ts)
    */
   shutdownWait: num("SHUTDOWN_WAIT", 6 * 60 * MIN, { min: 0, integer: true }),
-  schedulerTick: num("SCHEDULER_TICK", 5 * SEC, { min: 1 }),
-  /** 保存先の実体と DB を突き合わせる間隔。外から消されたものをここで見つける */
-  reconcileInterval: num("RECONCILE_INTERVAL", 5 * MIN, { min: 1 }),
   /**
    * ディスク残量がこれを下回ったら知らせる (バイト)。**録画が全部失敗して初めて
    * 気付く**のを防ぐ。録画 1 本は数百 MB〜数 GB なので、既定は数本ぶんの余裕がある 20 GB。
@@ -323,11 +293,6 @@ export const config = {
   diskLowThreshold: num("DISK_LOW_THRESHOLD", 20 * 1024 * 1024 * 1024, {
     min: 0,
   }),
-  /**
-   * チューナー (エージェント) に繋がらない状態がこれだけ続いたら知らせる。
-   * 一瞬の切れ (デプロイ・つなぎ直し) で鳴らさないための猶予 (agent-events.ts)
-   */
-  agentDownGrace: num("AGENT_DOWN_GRACE", 3 * MIN, { min: 0 }),
   /**
    * 局ロゴの定期チェックの間隔。**ほかの選局を共有する** (`logo.sweep`)。自分で開くのは、衛星のロゴが足りない間に
    * その中継 (ケーブルで再送信しているチャンネルも) を受けられるチューナーが空いているときに、当たりの中継で待つ (分からなければ探す。`logo.awaitCarousel`)。
@@ -370,7 +335,7 @@ export const config = {
   oidcGroup: str("OIDC_GROUP", ""),
   /**
    * **何も聞かずに通すネットワーク。** CIDR (IPv4・IPv6。アドレスそのままでも) のカンマ区切り
-   * (`10.10.0.0/16`)。当たり、知っている名前 (下の `allowedHosts`) で来れば OIDC も掛からない
+   * (`10.10.0.0/16`)。当たり、許可した名前 (下の `allowedHosts`) で来れば OIDC も掛からない
    * (どう効くかは `auth.trusted` と `auth.knownHost`)。
    *
    * **前段 (リバースプロキシ) があるなら `TRUSTED_PROXIES` に前段のアドレスを書く。**

@@ -1,9 +1,9 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
-import { count, eq, sql } from "drizzle-orm";
+import { and, count, eq, inArray, sql } from "drizzle-orm";
 
 import type { ChannelType, Transport } from "../types";
 import { fakeAgentTls, fakeAgentUrl } from "./fake-agent";
@@ -16,7 +16,7 @@ import { trustFakeAgent } from "./fake-agent-trust";
  * 番組表を取得するのは denpa 自身。取得するほうは 1 チャンネルに数分かかるので、
  * 局だけ先に取り込めることを確かめる。
  *
- * 環境変数ではなく設定そのものを書き換えている (files.test.ts と同じ理由)。
+ * 環境変数ではなく設定そのものを書き換えている (`config` は読み込んだときに 1 度だけ環境変数を読むため)。
  */
 const { config } = await import("./config");
 config.dbPath = join(mkdtempSync(join(tmpdir(), "denpa-epg-")), "denpa.db");
@@ -87,9 +87,12 @@ const {
   followOnAir,
   savePrograms,
   SERVICE_ORDER,
+  SERVICE_FORGET_AFTER,
   SERVICE_TYPE_ORDER,
   serviceCounts,
+  markGGuide,
   setHidden,
+  shownServices,
   settle,
   readChannels,
   sync,
@@ -101,6 +104,7 @@ const {
   widenServices,
 } = await import("./epg");
 const { subscribe } = await import("./events");
+const { serviceKey } = await import("./tuner");
 
 describe("syncServicesOnly", () => {
   test("番組表を待たずに局だけ取り込む", async () => {
@@ -320,7 +324,7 @@ describe("消えた局の片付け", () => {
     // 局が丸ごと入れ替わった (スキャンのやり直し)
     offered = [channel(23609, "別の局")];
     syncServicesOnly(await readChannels());
-    unseenFor(3239123608, config.serviceForgetAfter + 1);
+    unseenFor(3239123608, SERVICE_FORGET_AFTER + 1);
     syncServicesOnly(await readChannels());
 
     expect(orm().select({ n: count() }).from(programs).get()).toEqual({ n: 0 });
@@ -568,8 +572,8 @@ describe("消えた局の片付け", () => {
     // 2 局とも一覧から外れ、しばらくして片付く (システムの取り消し)
     offered = [channel(23699, "ほかの局")];
     syncServicesOnly(await readChannels());
-    unseenFor(MX, config.serviceForgetAfter + 1);
-    unseenFor(OTHER, config.serviceForgetAfter + 1);
+    unseenFor(MX, SERVICE_FORGET_AFTER + 1);
+    unseenFor(OTHER, SERVICE_FORGET_AFTER + 1);
     syncServicesOnly(await readChannels());
     expect(states()).toEqual([
       { id: 1, state: "canceled", canceled_by: "system" },
@@ -1140,7 +1144,7 @@ describe("savePrograms", () => {
       expect(epgAt()).toBeNumber();
     });
 
-    test("時刻が未定の番組と、知らない局の番組は写さない", async () => {
+    test("時刻が未定の番組と、局の表に無い局の番組は写さない", async () => {
       await fresh();
       const undecided = event({ eventId: 3, duration: null });
       const stranger = event({ eventId: 4, serviceId: 99 });
@@ -1629,5 +1633,134 @@ describe("読めなかったエージェントの取り込み直し", () => {
     stop();
     // 繋ぎ直しと同じく知らせる (`onReachable` は起動時に呼ばない)。起動時の取り込みが読めなかったときに使うため
     expect(subscribed).toBe(1);
+  });
+});
+
+/**
+ * **Gガイドの局ははじめから非表示にする** (`markGGuide`・`schema.hiddenService`)。PMT のデータの ES に Gガイドの
+ * data_component_id (0x000A) があるデータ放送の局だけを隠す。BML の ES は Gガイドの局にもあるので見分けに使わない。
+ * どのテストも、局を取り込み直したまっさらな状態から始める
+ */
+describe("Gガイドの局 (markGGuide)", () => {
+  /** 本番の T22 の形。テレビの局 1072、Gガイドの局 1183、ふつうのデータ放送の局 1184 */
+  const station = (type: ChannelType, name: string) => {
+    const at = {
+      ...channel(1072, "テレ東1"),
+      type,
+      channel: name,
+      transportStreamId: 32_737,
+    };
+    at.services.push(
+      {
+        serviceId: 1183,
+        serviceType: 192,
+        name: "Ｇガイド",
+        partialReception: false,
+      },
+      {
+        serviceId: 1184,
+        serviceType: 192,
+        name: "テレ東データ",
+        partialReception: false,
+      },
+    );
+    return at;
+  };
+  const id = (serviceId: number, type: ChannelType = "GR") =>
+    serviceKey(32391, serviceId, type);
+  const ids = [1072, 1183, 1184].map((serviceId) => id(serviceId));
+  const catv = [1072, 1183, 1184].map((serviceId) => id(serviceId, "CATV"));
+  const read = () =>
+    orm()
+      .select({
+        id: services.id,
+        hidden: services.hidden,
+        gguide: services.gguide,
+      })
+      .from(services)
+      .where(inArray(services.id, ids))
+      .orderBy(services.id)
+      .all();
+  const shown = () =>
+    orm()
+      .select({ id: services.id })
+      .from(services)
+      .where(and(shownServices(), inArray(services.id, ids)))
+      .orderBy(services.id)
+      .all()
+      .map((row) => row.id);
+  /** 本番の T22 で読んだ PMT。テレビの局が 0x000A を持っていても、データ放送の局でなければ書かない */
+  const t22 = new Map([
+    [1072, [0x000a]],
+    [1183, [0x000c, 0x000a]],
+    [1184, [0x000c]],
+  ]);
+
+  beforeEach(async () => {
+    orm()
+      .delete(services)
+      .where(inArray(services.id, [...ids, ...catv]))
+      .run();
+    offered = [station("GR", "T22")];
+    syncServicesOnly(await readChannels());
+  });
+  afterAll(async () => {
+    orm()
+      .delete(services)
+      .where(inArray(services.id, [...ids, ...catv]))
+      .run();
+    offered = [channel(23608, "ＴＯＫＹＯ　ＭＸ")];
+    syncServicesOnly(await readChannels());
+  });
+
+  test("Gガイドの data_component_id があるデータ放送の局だけを隠し、テレビの局は隠さない", () => {
+    // まだ PMT を読んでいなければ、どの局も出す
+    expect(shown()).toEqual(ids);
+
+    expect(markGGuide("GR:T22", 32391, "GR", t22)).toBe(2);
+    expect(read()).toEqual([
+      { id: id(1072), hidden: null, gguide: null },
+      { id: id(1183), hidden: null, gguide: true },
+      { id: id(1184), hidden: null, gguide: false },
+    ]);
+    expect(shown()).toEqual([id(1072), id(1184)]);
+    // 同じ結果は書き直さない
+    expect(markGGuide("GR:T22", 32391, "GR", t22)).toBe(0);
+  });
+
+  test("一度 Gガイドと決めた局は、Gガイドの ES が PMT から外れても出し直さない", () => {
+    expect(markGGuide("GR:T22", 32391, "GR", t22)).toBe(2);
+    expect(markGGuide("GR:T22", 32391, "GR", new Map([[1183, [0x000c]]]))).toBe(
+      0,
+    );
+    expect(shown()).toEqual([id(1072), id(1184)]);
+  });
+
+  test("「再表示」は残り、番組表を取得し直しても局を取り込み直しても隠し直さない", async () => {
+    expect(markGGuide("GR:T22", 32391, "GR", t22)).toBe(2);
+    expect(await setHidden(id(1183), false)).toEqual([id(1183)]);
+    expect(shown()).toEqual(ids);
+
+    expect(markGGuide("GR:T22", 32391, "GR", t22)).toBe(0);
+    syncServicesOnly(await readChannels());
+    expect(shown()).toEqual(ids);
+    expect(read()[1]).toEqual({ id: id(1183), hidden: false, gguide: true });
+  });
+
+  test("ケーブルで読んだ PMT は、ケーブルの局にだけ書く (アンテナの同じ局とは ID が違う)", async () => {
+    offered = [station("GR", "T22"), station("CATV", "C22")];
+    syncServicesOnly(await readChannels());
+
+    expect(
+      markGGuide("CATV:C22", 32391, "CATV", new Map([[1183, [0x000a]]])),
+    ).toBe(1);
+    const gguide = (serviceId: number) =>
+      orm()
+        .select({ gguide: services.gguide })
+        .from(services)
+        .where(eq(services.id, serviceId))
+        .get()?.gguide;
+    expect(gguide(id(1183, "CATV"))).toBe(true);
+    expect(gguide(id(1183))).toBeNull();
   });
 });

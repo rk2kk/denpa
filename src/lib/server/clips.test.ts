@@ -57,6 +57,12 @@ const {
 } = await import("./clips");
 const { deleteRecordingFiles } = await import("./files");
 const { CLIP_BYTES_MOST, CLIP_PAGE } = await import("../clips");
+const {
+  libraryFile,
+  load: loadLibrary,
+  markerName,
+} = await import("./storage");
+const LIBRARY_ID = "0123456789abcdef0123456789abcdef";
 
 /** 行の画像の名前 */
 function fileOfId(id: number): string {
@@ -507,6 +513,29 @@ describe("置く・探す・消す", () => {
     expect(deleteClips([id])).toBe(0);
   });
 
+  test("保存先を選んでいて繋がらない間は、消すのを断って画像を残す", async () => {
+    const id = await put("A");
+    const file = orm().select().from(clips).get()!.file;
+    const marker = join(config.encodedDir, markerName(LIBRARY_ID));
+    writeFileSync(
+      libraryFile(),
+      JSON.stringify({ path: config.encodedDir, id: LIBRARY_ID }),
+    );
+    try {
+      loadLibrary("win32");
+      expect(() => deleteClips([id])).toThrow(
+        `保存先 (${config.encodedDir}) に繋がらないため、切り抜きを削除できません`,
+      );
+      expect(existsSync(clipPath(file))).toBe(true);
+      writeFileSync(marker, "");
+      expect(deleteClips([id])).toBe(1);
+    } finally {
+      rmSync(libraryFile(), { force: true });
+      rmSync(marker, { force: true });
+      loadLibrary("win32");
+    }
+  });
+
   test("録画を消しても切り抜きは残り、録画への行き先だけ外れる", async () => {
     const recording = orm()
       .insert(recordings)
@@ -586,7 +615,7 @@ describe("字幕・コメントを分けて受ける", () => {
     expect(status(() => checkParts({ frame, captions: big }))).toBe(413);
   });
 
-  test("multipart から読む。映像が無い・文字の部分は 400、知らない名前は読み捨てる", async () => {
+  test("multipart から読む。映像が無い・文字の部分は 400、決まっていない名前は読み捨てる", async () => {
     const form = new FormData();
     form.append("frame", new Blob([png(1920, 1080)]), "frame.png");
     form.append("comments", new Blob([png(1920, 1080, "c")]), "comments.png");

@@ -11,9 +11,9 @@ const HOUR = 3_600_000;
 const JST = 9 * HOUR;
 
 /** カウントダウンを始める秒 (23:59:50 から 10・9・8…) */
-export const COUNT_FROM = 10;
+const COUNT_FROM = 10;
 /** 0:00 に「あけましておめでとうございます」を出しておく長さ */
-export const GREET_FOR = 3_000;
+const GREET_FOR = 3_000;
 /** 紙吹雪を出しておく長さ。落ちきるまで (`NewYear.svelte` の動きの長さより少し長く) */
 export const CONFETTI_FOR = 3_500;
 
@@ -24,9 +24,9 @@ const BASE_TO = 20_000;
 const SPIKE_FROM = 20_000;
 const SPIKE_TO = 90_000;
 /** 跳ねたとみなす勢いの下限 (1 分あたりのコメント数)。少ない局の揺れで降らせない */
-export const SPIKE_MIN = 20;
+const SPIKE_MIN = 20;
 /** 跳ねたとみなす倍率 (前の勢いの何倍か) */
-export const SPIKE_RATIO = 2;
+const SPIKE_RATIO = 2;
 
 /** 日本時間の年・月・日 */
 export function jstDate(ms: number): {
@@ -155,13 +155,13 @@ export function nearNewYear(ms: number): boolean {
 export interface YearSummary {
   /** 数えた年 (去年) */
   year: number;
-  /** 録画した本数 (失敗したものは入れない。あとで消したものは入れる) */
+  /** 録画した本数 (失敗したものは、あとで消しても入れない。録れてからあとで消したものは入れる) */
   recorded: number;
   /** 録画した長さの合計 (ms) */
   recordedMs: number;
   /** いちばん録った局。録画が無ければ null */
   topRecorded: string | null;
-  /** 観終えた録画の本数 */
+  /** 観終えた録画の本数 (録画した本数と同じく、失敗したものは入れず、あとで消したものは入れる) */
   watched: number;
   /** 観終えた録画がいちばん多い局。無ければ null */
   topWatched: string | null;

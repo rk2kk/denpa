@@ -181,7 +181,7 @@ if [ "$input" = "pipe:0" ]; then
     # 実機の tvk (T15) で出た形をそのまま真似る。局が 3 つ入っている TS で
     # -probesize が足りず、-map が解決できないまま終了する。**1 バイトも出さずに
     # 終了するので、伝えないと画面は前のコマを貼ったまま 6 秒たって黒くなるだけ**。
-    # 字幕側は落とさない (映像だけが死ぬ場合を試したい)
+    # 字幕側は落とさない (映像の ffmpeg だけが終了する場合を試したい)
     if [ -f "${FAKE_FFMPEG_LIVE_FAIL_FILE:-/nonexistent}" ] &&
         printf '%s\n' "$@" | grep -qx -- 'libx264'; then
         echo "Failed to set value '0:p:24632:v:0' for option 'map': Invalid argument" >&2
@@ -224,6 +224,14 @@ if [ "$input" = "pipe:0" ]; then
         fi
         if printf '%s\n' "$@" | grep -qx -- 'libx264'; then
             exec bun "$(dirname "$0")/fmp4-loop.ts" "$(dirname "$0")/live-h264.mp4"
+        fi
+        # 音声だけ (映像を名指しせずに音声をエンコードする。`server/live.ts` の `encodeArgs` の `audio`) は、映像を外したものを流す。
+        # 出口が fMP4 (`-frag_duration`) のものだけ。ADTS で出す `file?audio=only` は外す。観る画面の `stream?codec=audio` も当たるが、
+        # 今の E2E は観る画面の応答を `page.route` で返している
+        if ! printf '%s\n' "$@" | grep -qE -- ':v:0$' &&
+            printf '%s\n' "$@" | grep -qx -- '-c:a' &&
+            printf '%s\n' "$@" | grep -qx -- '-frag_duration'; then
+            exec bun "$(dirname "$0")/fmp4-loop.ts" "$(dirname "$0")/live-h264.mp4" audio
         fi
     fi
 

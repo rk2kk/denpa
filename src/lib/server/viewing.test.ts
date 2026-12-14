@@ -35,20 +35,28 @@ const gpu3 = ["av1", "hevc", "h264"] as const;
 describe("観るときの決まり (画面の load と GET /api/playback/options)", () => {
   test("設定が無ければ、外の名前は外・家の中のアドレスは家の中。GPU が無ければその場でエンコードできるのは H.264 だけで、AV1 と H.265 を外させる", () => {
     expect(
-      viewingOptions(new URL("https://dp.example.com/live"), ["h264"]),
+      viewingOptions(
+        new URL("https://dp.example.com/live"),
+        ["h264"],
+        ["h264"],
+      ),
     ).toEqual({
       indoor: false,
       liveCodecs: ["h264"],
       hidden: ["av1", "hevc"],
       hevc: false,
+      uhdCodecs: ["h264"],
+      uhdHidden: ["av1", "hevc"],
     });
     expect(
-      viewingOptions(new URL("http://192.168.1.20:3000/"), ["h264"]),
+      viewingOptions(new URL("http://192.168.1.20:3000/"), ["h264"], ["h264"]),
     ).toEqual({
       indoor: true,
       liveCodecs: ["h264"],
       hidden: ["av1", "hevc"],
       hevc: false,
+      uhdCodecs: ["h264"],
+      uhdHidden: ["av1", "hevc"],
     });
   });
 
@@ -66,12 +74,18 @@ describe("観るときの決まり (画面の load と GET /api/playback/options
 
   test("GPU で H.265 と H.264 をエンコードできれば H.265 を出せて、テレビのアプリには AV1 と H.264 を外させる", () => {
     expect(
-      viewingOptions(new URL("https://dp.example.com/live"), ["hevc", "h264"]),
+      viewingOptions(
+        new URL("https://dp.example.com/live"),
+        ["hevc", "h264"],
+        ["h264"],
+      ),
     ).toEqual({
       indoor: false,
       liveCodecs: ["hevc", "h264"],
       hidden: ["av1", "h264"],
       hevc: true,
+      uhdCodecs: ["h264"],
+      uhdHidden: ["av1", "hevc"],
     });
   });
 
@@ -83,6 +97,16 @@ describe("観るときの決まり (画面の load と GET /api/playback/options
     ]);
     expect(options.hidden).toEqual(["hevc", "h264"]);
     expect(options.hevc).toBe(true);
+  });
+
+  test("4K の局の並びは別に渡す。GPU に載る AV1 があればテレビのアプリの 4K の局のメニューから H.265 と H.264 を外させる", () => {
+    const options = viewingOptions(
+      new URL("https://dp.example.com/live"),
+      ["av1", "hevc", "h264"],
+      ["av1", "h264"],
+    );
+    expect(options.uhdCodecs).toEqual(["av1", "h264"]);
+    expect(options.uhdHidden).toEqual(["hevc", "h264"]);
   });
 });
 
@@ -129,6 +153,10 @@ describe("前回の局と選択の控え (cookie)", () => {
       "auto",
     );
     expect(readKept(cookie({ choice: "raw" }), ["h264"]).choice).toBe("raw");
+    // GPU が先の並び (Intel N100) でも、選んでいた H.264 はそのまま (issue #3615)
+    expect(
+      readKept(cookie({ choice: "h264" }), ["hevc", "h264", "av1"]).choice,
+    ).toBe("h264");
   });
 });
 
@@ -141,9 +169,16 @@ describe("開いたときに先回りする形式と局", () => {
   test("自動なら家の中は MPEG-2、外は AV1。選んだものは場所によらずそれ", () => {
     expect(warmFormat("auto", true)).toBe("raw");
     expect(warmFormat("auto", false, "mpeg2", gpu3)).toBe("av1");
-    // GPU で AV1 をエンコードできなければ、外の先回りも H.265 か H.264
+    // AV1 をその場でエンコードできなければ、外の先回りも H.265 か H.264
     expect(warmFormat("auto", false, "mpeg2", ["hevc", "h264"])).toBe("hevc");
     expect(warmFormat("auto", false, "mpeg2", ["h264"])).toBe("h264");
+    // GPU で H.265・H.264、ソフトウェアの SVT-AV1 も間に合うサーバ (Intel N100) は、外も GPU の H.265 (issue #3615)
+    expect(warmFormat("auto", false, "mpeg2", ["hevc", "h264", "av1"])).toBe(
+      "hevc",
+    );
+    expect(warmFormat("auto", true, "mpeg2", ["hevc", "h264", "av1"])).toBe(
+      "raw",
+    );
     expect(warmFormat("av1", true)).toBe("av1");
     expect(warmFormat("raw", false)).toBe("raw");
   });
@@ -219,7 +254,7 @@ describe("形式をサーバに選ばせる (codec=auto)", () => {
   /** どれも GPU でエンコードできる */
   const gpu = () => ({ kind: "test" }) as never;
 
-  test("playable を省けば H.264 だけ。知らない値は捨て、何も残らなければ null", () => {
+  test("playable を省けば H.264 だけ。決まっていない値は捨て、何も残らなければ null", () => {
     expect(parseFormats(null)).toEqual(["h264"]);
     expect(parseFormats("raw,av1,vp9,av1")).toEqual(["raw", "av1"]);
     expect(parseFormats("")).toBeNull();
@@ -243,9 +278,18 @@ describe("形式をサーバに選ばせる (codec=auto)", () => {
     );
     // 外の並びに放送のままは無い
     expect(autoFormat({ ...base, formats: ["raw"], indoor: false })).toBeNull();
+    // GPU が先の並び (Intel N100) なら、外は AV1 を再生できる端末にも GPU の H.265 (issue #3615)
+    const n100 = { ...base, live: ["hevc", "h264", "av1"] as const };
+    expect(autoFormat({ ...n100, formats: all, indoor: false })).toBe("hevc");
+    expect(
+      autoFormat({ ...n100, formats: ["raw", "av1", "h264"], indoor: false }),
+    ).toBe("h264");
+    expect(autoFormat({ ...n100, formats: ["av1"], indoor: false })).toBe(
+      "av1",
+    );
   });
 
-  test("H.265 はライブで GPU のときだけ。追っかけでは出さない", () => {
+  test("H.265 はライブでその場でエンコードできるとき (`live` にあるとき) だけ。追っかけでは出さない", () => {
     const formats = ["hevc", "h264"] as const;
     expect(
       autoFormat({

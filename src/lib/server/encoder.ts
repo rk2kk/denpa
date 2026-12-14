@@ -21,7 +21,14 @@ import {
   type ScanReader,
   scanReader,
 } from "@danything/arib/cm-scan";
-import { and, eq, getTableColumns, inArray, sql } from "drizzle-orm";
+import {
+  and,
+  eq,
+  getTableColumns,
+  inArray,
+  notInArray,
+  sql,
+} from "drizzle-orm";
 
 import { audioChannels, audioTitles, DUAL_MONO } from "#lib/arib.js";
 
@@ -60,6 +67,34 @@ import { scan } from "./cm-run";
 import { config } from "./config";
 import { noteDecoded, noteStillScrambled } from "./contracts";
 import { affected, now, orm } from "./db";
+import {
+  conversionsInUse,
+  type Held,
+  holdUse,
+  liveRssInUse,
+  onFreed,
+  recordsOn,
+} from "./device-use";
+import { queuePressure, recordLimitNow, recordSteps } from "./encode-choice";
+import {
+  measuringRss,
+  memoryHalf,
+  noteJobDone,
+  noteJobPeak,
+  recordEstimate,
+  setRecordRss,
+  transcodeRss,
+} from "./encode-memory";
+import {
+  admitJob,
+  CPU,
+  pickStart,
+  recordBudget,
+  recordCap,
+  recordsClosed,
+  type Waiter,
+  waitQueue,
+} from "./encode-room";
 import { slotPool } from "./encode-slots";
 import { type ChaptersChanged, emit, type EncodeProgress } from "./events";
 import { usedByOther } from "./files";
@@ -73,13 +108,28 @@ import {
   UNMEASURED,
   windowLabel,
 } from "./fps";
-import { fileSize, pruneEmptyDirs, removeIfExists, scratchBase } from "./fsx";
-import { hwArgs, hwChain, hwReady, type HwWay, lacksExtradata } from "./hwenc";
+import {
+  fileSize,
+  pruneEmptyDirs,
+  removeIfExists,
+  scratchBase,
+  within,
+} from "./fsx";
+import {
+  hwArgs,
+  hwChain,
+  hwEncode,
+  hwReady,
+  type HwWay,
+  lacksExtradata,
+} from "./hwenc";
 import {
   encodeLateAudio,
   findLateAudio,
   type LateAudio,
   lateOffset,
+  scanAudioEs,
+  usableAudio,
 } from "./late-audio";
 import {
   encodedFiles,
@@ -88,6 +138,11 @@ import {
   libraryFamily,
   libraryPath,
 } from "./library";
+import { parallelCounts } from "./live-load";
+import { cutMaterial, wantsMaterial } from "./measure-material";
+import { parseBenchmark, parseMaxrss, parseVmHwm } from "./measure-read";
+import { sendMeasureSignal } from "./measure-signals";
+import { noteJobSpeed, readText } from "./measure-store";
 import {
   removeSidecars,
   sidecarPaths,
@@ -100,11 +155,13 @@ import { recordedBroadcast, recordedMedia } from "./recorded-broadcast";
 import { recordingSummary, tsHeadOf } from "./recording";
 import { recordingInput, verifyRecording } from "./recording-io";
 import { encodeJobs, programs, recordings, services } from "./schema";
-import { descramble, isDecoded, isScrambled } from "./scramble";
+import { descramble, isDecoded, isScrambled, scrambledBody } from "./scramble";
 import { settings } from "./settings";
+import { stallReason, stallWatch } from "./stall";
+import { ensureDir, reachable, StorageUnreachable } from "./storage";
 import { chunks, lines, lowerPriority, run, sideOutput } from "./stream";
 import { displayTitle } from "./title";
-import { tsProbe } from "./ts-probe";
+import { probeSize, tsProbe } from "./ts-probe";
 import { HLG_PARAMS, HLG_TO_SDR, UHD_HEIGHT } from "./uhd";
 import { saveVideoLoss } from "./video-loss";
 import { notify } from "./webhook";
@@ -172,7 +229,7 @@ async function measureWindow(
  * 散らせば CM に重なるのは 5 窓のうち多くて 2 つで、多数決は動かない (CM はフィルム撮りも多い)。
  * 冒頭に固めると、アバン+OP の激しい動きに引きずられる
  */
-async function measureSmoothMotion(
+export async function measureSmoothMotion(
   source: string,
   durationSec: number,
   signal: AbortSignal,
@@ -214,7 +271,7 @@ async function measureSmoothMotion(
  * `scale=trunc(iw*sar/2)*2` のように ffmpeg の式で書くと、SAR が読めない
  * 素材で `sar` が 0 になり、幅 0 で落ちる。数で渡せばその目はない
  */
-function squarePixels(
+export function squarePixels(
   size: { width: number; height: number } | undefined,
 ): string | null {
   if (size === undefined) return null;
@@ -230,7 +287,7 @@ function wayName(way: HwWay | undefined): string {
 
 /**
  * エンコードするコーデックの並び。**先頭 (1 本目) が CM を一緒に探す。** 選んだもの (AV1 → H.265 → H.264 の順。
- * `settings.parseCodecs`) のまま、H.265 をエンコードできる GPU が無ければ H.265 は外す (ソフトウェアのエンコーダを組んでいない)
+ * `settings.parseCodecs`) のまま、H.265 をエンコードできる GPU が無ければ H.265 は外す (録画はソフトウェアで H.265 をエンコードしない)
  */
 export function encodeOrder(
   chosen: readonly HwCodec[],
@@ -239,10 +296,37 @@ export function encodeOrder(
   return chosen.filter((codec) => codec !== "hevc" || hevcReady);
 }
 
-/** GPU のデバイスを回す番。1 本エンコードするごとに先頭のデバイスを入れ替える (hwenc.hwChain) */
-let hwTurn = 0;
+/**
+ * **放送 (4K の局でない) の録画のエンコードの前処理** (インタレ解除と、渡されたときの引き伸ばし)。
+ * エンコードする引数 (`videoArgs`) と、測るときの比べる元 (`encode-measure.ts`) で同じものを使う
+ */
+export function encodeSteps(smooth: boolean, scale: string | null): string[] {
+  return [deinterlace(smooth), ...(scale === null ? [] : [scale])];
+}
 
-function videoArgs(
+/**
+ * 画素が横長なら、正方形に直した大きさ (地上波の HD は 1440x1080 の SAR 4:3 → 1920x1080)。
+ * **もともと正方形なら undefined** (同じ大きさへの scale は仕事が増えるだけ)。エンコードと測る素材で同じ決め方にする
+ */
+export function squareSize(measured: {
+  width: number;
+  height: number;
+  sar: number;
+}): { width: number; height: number } | undefined {
+  if (
+    !Number.isFinite(measured.width) ||
+    !Number.isFinite(measured.height) ||
+    measured.sar === 1
+  )
+    return undefined;
+  const width = Math.round((measured.width * measured.sar) / 2) * 2;
+  return width > 0 && width !== measured.width
+    ? { width, height: measured.height }
+    : undefined;
+}
+
+/** 録画の映像の引数 (`-vf` のフィルタ、`-c:v` に続くもの、入力より前に置く GPU のデバイス)。測るとき (`encode-measure.ts`) も同じものを使う */
+export function videoArgs(
   codec: HwCodec,
   smooth: boolean,
   scale: string | null,
@@ -260,13 +344,13 @@ function videoArgs(
     ? hdr
       ? [HLG_PARAMS]
       : [`scale=-2:${UHD_HEIGHT}`, ...HLG_TO_SDR]
-    : [deinterlace(smooth), ...(scale === null ? [] : [scale])];
+    : encodeSteps(smooth, scale);
   if (hardware !== null) {
     /*
      * **GPU (VA-API・NVENC・QSV・AMF・VideoToolbox・MediaCodec・Rockchip MPP・V4L2 M2M)。** インタレ解除も引き伸ばしも CPU のフィルタで
      * 済ませ、エンコードするところだけ GPU に渡す。引数と画質の決め方は hwenc.hwArgs
      * (Rockchip MPP・NVENC・AMF・VideoToolbox・MediaCodec・V4L2 M2M は出す高さとコマ数でビットレートを決める)。
-     * 使うかどうかは `hwChain` (起動時の試しのエンコードと設定)。**落ちたら次の方式か
+     * 使うかどうかは `encode-choice.recordWays` (起動時の試しのエンコード・設定・測った結果)。**落ちたら次の方式か
      * ソフトウェアで再エンコードする** (runJob) ので、ここで保険はかけない
      */
     const hw = hwArgs(hardware, codec, {
@@ -297,7 +381,7 @@ function videoArgs(
    * **8bit で出す** (10bit は 2% 小さいだけで 15% 遅く、Main10 をデコードできる相手が要る)。
    * 実測は docs/encode.md「10bit では出しません」
    *
-   * **H.265 はソフトウェアでエンコードしない** (libx265 を組んでいない。GPU が全部落ちたら、その 1 本は失敗にする。
+   * **H.265 はソフトウェアでエンコードしない** (libx265 は録画に使わない。GPU が全部落ちたら、その 1 本は失敗にする。
    * `runJob` の `encodeWays`)。ここに来るのは呼ぶ側の誤りなので、別のコーデックにせず例外にする
    */
   if (codec === "hevc")
@@ -317,12 +401,16 @@ const PROGRESS_INTERVAL = 2000;
 
 /** 走っているジョブの ID。ffmpeg の起動前から入る */
 const runningJobs = new Set<number>();
+/** 走っているジョブのうち 4K の局の録画。メモリを 1080p の何倍かで見積もり、同時に `encode-room.UHD_MOST` 本まで */
+const runningUhd = new Set<number>();
+/** 走っているジョブのうち CM 検出だけのもの。録画のエンコードのメモリ (`runningRss`) には数えない */
+const runningCm = new Set<number>();
 /**
  * 同時に走らせるエンコードの枠。**数えるのは ffmpeg の本数** (コーデックをいくつも選んだ録画は、コーデックごとに
  * 1 本ずつ同時に動く)。決め方は `encode-slots.ts`
  */
 const slots = slotPool(
-  () => config.encodeConcurrency,
+  () => recordLimitNow().limit,
   () => pump(),
 );
 /** kill 用。ffmpeg が起動している間だけ入る。コーデックごとに同時に走るので、ジョブごとに何本か */
@@ -379,16 +467,15 @@ interface EncodeOptions {
   /** 音声トラックの名前。**番組表と同じ言い方** (`arib.audioTitles`) */
   audioTitles?: string[];
   /**
-   * 使う音声 (音声の何本目か。`cm.probeLiveAudio`)。**冒頭に中身の無い音声を外すため。**
-   * 無い・空なら全部使う。デュアルモノでは 1 本目を左右に割り、残りはそのまま使う
+   * 使う音声 (音声の何本目か。`cm.probeLiveAudio` から `late-audio.usableAudio` で選んだもの)。**中身の無い音声を外すため。**
+   * 無ければ全部使い、空なら音声なしでエンコードする (中身のある音声が 1 本も無い)。デュアルモノでは 1 本目を左右に割り、残りはそのまま使う
    */
   audioStreams?: number[];
   /** 入れ物 (mkv) の title に埋め込む番組名 (`title.displayTitle`) */
   mediaTitle?: string;
   /**
    * GPU でエンコードする経路 (どのデバイスを `vaapi` / `rkmpp` / `nvenc` / `qsv` / `amf` / `videotoolbox` / `mediacodec` / `v4l2m2m` のどれで)。使えるかどうかは
-   * `hwenc.hwChain` が決めていて、runJob がその順に渡す。落ちたら次、
-   * 最後はソフトウェア (undefined)
+   * `encode-choice.recordWays` が決めていて、runJob がその順に渡す。落ちたら次へ。ソフトウェアは undefined
    */
   hardware?: HwWay | undefined;
   /**
@@ -530,9 +617,11 @@ export function buildArgs(
    * チャンネル数は番組表の構成にそろえる (`audioChannels`)。出す何本目 (out) と、入力の何本目は `audioStreams` で対応する
    */
   const streams = options.audioStreams ?? [];
+  // 中身のある音声が 1 本も無い (`audioStreams` が空)。音声を map しない。中身の無い音声を map すると ffmpeg が書き出さずに溜め続ける (#3618)
+  const silent = options.audioStreams?.length === 0;
   const channels = options.audioChannels ?? [];
   let titles: number[] = [];
-  if (audioType === DUAL_MONO) {
+  if (!silent && audioType === DUAL_MONO) {
     /*
      * 1 本目 (左に主音声・右に副音声) を左右 2 本に割る。**ほかの音声はそのまま足す** (2 本目の ES が
      * あるデュアルモノの番組。名前は `audioTitles` の 3 つ目から)。中身のある音声が分からなければ 1 本目だけを割る。
@@ -560,7 +649,7 @@ export function buildArgs(
     // 割った 2 本の名前は番組表の 1 本目 (デュアルモノの音声) のもの。番組表の構成 (`audio_type`) は 1 本目の音声なので、
     // 割るのも 1 本目と見ている。2 本目からの音声 k の名前は `audioTitles` の k + 1 番目
     titles = [0, 1, ...others.map((index) => index + 1)];
-  } else {
+  } else if (!silent) {
     // 音声ストリームを全て使う (多言語放送などで複数トラックある場合に備える)。
     // ただし冒頭に中身の無いもの (次の番組の副音声・途中から現れる副音声) は外す (`audioStreams`)
     if (streams.length === 0) args.push("-map", "0:a");
@@ -572,7 +661,8 @@ export function buildArgs(
     });
     if (streams.length > 0) titles = streams;
   }
-  args.push("-c:a", "libopus", "-b:a", "256k"); // 元の放送 (AAC 256 kbps) と同じビットレート
+  // 元の放送 (AAC 256 kbps) と同じビットレート
+  if (!silent) args.push("-c:a", "libopus", "-b:a", "256k");
 
   // 字幕は**映像・音声のあと**に map する (= 最後のトラック)。映像が先頭でないと弱いデマルチプレクサがある
   args.push(...captionArgs());
@@ -587,7 +677,11 @@ export function buildArgs(
    * 外した音声があるときは、出す何本目と名前の何番目を `titles` で対応させる
    */
   const names = options.audioTitles ?? [];
-  const named = titles.length === 0 ? names.map((_, i) => i) : titles;
+  const named = silent
+    ? []
+    : titles.length === 0
+      ? names.map((_, i) => i)
+      : titles;
   named.forEach((from, out) => {
     const title = names[from];
     if (title === undefined || title === "") return;
@@ -596,7 +690,8 @@ export function buildArgs(
 
   // トラックの default フラグを明示する (未設定だとプレイヤーが自動選択せず音声が出ないことがある。
   // 字幕は captionArgs で立てる)
-  args.push("-disposition:v:0", "default", "-disposition:a:0", "default");
+  args.push("-disposition:v:0", "default");
+  if (!silent) args.push("-disposition:a:0", "default");
 
   /*
    * 進捗を key=value 形式で出力させる。stderr の人間向けログをパースするより確実。
@@ -620,11 +715,180 @@ export function buildArgs(
 }
 
 /**
- * いま走っているエンコード (CM 検出のやり直しも) の本数。Windows と Mac をスリープさせないか (`power.ts`) と、
- * 通知領域・メニューバーのアプリが更新の前に確かめるとき (`/api/health`) に使う
+ * いま走っているエンコード (CM 検出のやり直しも) の本数。通知領域・メニューバーのアプリが更新の前に確かめるとき (`/api/health`) に使う。
+ * スリープさせないかは、待っているものも数える `pendingEncodes` で見る
  */
 export function runningEncodes(): number {
   return runningJobs.size;
+}
+
+/**
+ * まだ終わっていないエンコード (CM 検出のやり直しも) の本数。走っているものと、待ち行列で待っているもの。
+ * **Windows と Mac をスリープさせないか (`power.ts`) はこちらで見る。** 録り終えてから待ち行列に入ったジョブが動き出すまで
+ * (次の `pump` まで) と、枠が空くのを待つ間も、スリープさせないため (issue #3440。録画のあとエンコードが始まる前にスリープした)
+ */
+export function pendingEncodes(): number {
+  const queued =
+    orm()
+      .select({ n: sql<number>`count(*)` })
+      .from(encodeJobs)
+      .where(eq(encodeJobs.state, "queued"))
+      .get()?.n ?? 0;
+  return runningJobs.size + queued;
+}
+
+/** 録画のエンコードの枠の使われている数 (持ち枠を含む。ffmpeg の本数で数える)。エンコーダを測り始めてよいかに使う (`encode-measure.ts`) */
+export function encodeSlotsInUse(): number {
+  return slots.inUse();
+}
+
+/**
+ * **動いている録画のエンコードの ffmpeg のメモリのピークの和** (`encode-memory.recordRss`)。Linux は VmHWM を読み、そのジョブのピークとして覚える。
+ * 始めたばかりの ffmpeg はピークに届いていないので、見積もり (`encode-memory.recordEstimate`) より小さければ見積もりで数える。
+ * 読めないもの (Windows・Mac) と、まだ ffmpeg を起動していない実行中のジョブも見積もりで数える
+ */
+function runningRss(): number {
+  let sum = 0;
+  for (const jobId of runningJobs) {
+    if (runningCm.has(jobId)) continue;
+    const uhd = runningUhd.has(jobId);
+    const set = procs.get(jobId);
+    if (set === undefined || set.size === 0) {
+      sum += recordEstimate(uhd);
+      continue;
+    }
+    for (const proc of set) {
+      const peak = parseVmHwm(readText(`/proc/${proc.pid}/status`));
+      if (peak !== null) noteJobPeak(peak, uhd);
+      sum += Math.max(peak ?? 0, recordEstimate(uhd));
+    }
+  }
+  return sum;
+}
+setRecordRss(runningRss);
+
+/** VmHWM を読む間隔 (ms)。ffmpeg が終わる前に読んでおき、ジョブのピークとして覚える */
+const PEAK_INTERVAL = 10_000;
+let peakTimer: ReturnType<typeof setInterval> | null = null;
+
+/** 動いているジョブがある間だけ VmHWM を読み続ける */
+function watchPeaks(): void {
+  if (runningJobs.size === 0) {
+    if (peakTimer !== null) clearInterval(peakTimer);
+    peakTimer = null;
+    return;
+  }
+  if (peakTimer !== null) return;
+  peakTimer = setInterval(runningRss, PEAK_INTERVAL);
+  peakTimer.unref?.();
+}
+
+/** 録画のエンコードを始める方式と、数えたデバイス (`device-use.holdUse` の `record`)。`way` が undefined ならソフトウェア */
+interface Placed {
+  codec: HwCodec;
+  way: HwWay | undefined;
+  held: Held;
+}
+
+/** 方式を数える場所 (GPU のデバイス。ソフトウェアは `CPU`) */
+const placeOfWay = (way: HwWay | undefined): string => way?.device ?? CPU;
+
+function sameWay(a: HwWay | undefined, b: HwWay | undefined): boolean {
+  return (
+    a === b ||
+    (a !== undefined &&
+      b !== undefined &&
+      a.device === b.device &&
+      a.kind === b.kind)
+  );
+}
+
+/** その GPU で同時に動かす録画のエンコードの上限 (`encode-room.recordCap`) */
+function deviceCap(device: string, manual: boolean): number {
+  return recordCap(parallelCounts()?.get(device) ?? null, manual);
+}
+
+/**
+ * **録画のエンコードを始める方式を選ぶ** (`encode-room.pickStart`)。空いていなければ null。
+ * `lead` はジョブの 1 本目のコーデック (`pump` が選ぶ)。2 本目からは `waitWay` が、自分より先に待っているコーデックも数えて選ぶ。
+ * 選べなかったとき、`full` に上限に達していた GPU を足す (そこで測っていれば止めさせる。`encode-measure.ts`)
+ */
+function pickWay(
+  codec: HwCodec,
+  uhd: boolean,
+  lead: boolean,
+  waiter: Waiter | null = null,
+  full: Set<string> | null = null,
+): { way: HwWay | undefined } | null {
+  const { steps, manual } = recordSteps(codec, uhd);
+  const counts = parallelCounts();
+  const first = (steps[0]?.ways ?? []).flatMap((way) =>
+    way === undefined ? [] : [way.device],
+  );
+  if (waiter !== null) waiter.devices = new Set(first);
+  const busy = (device: string) =>
+    recordsOn(device) + waiters.ahead(device, waiter);
+  const cap = (device: string) => deviceCap(device, manual);
+  const found = pickStart({
+    steps,
+    manual,
+    lead,
+    pressure: lead && queuePressure(),
+    busy,
+    cap,
+    live: (device) =>
+      counts?.has(device) === true && conversionsInUse(device) > 0,
+  });
+  if (found === null && full !== null)
+    for (const device of first)
+      if (busy(device) >= cap(device)) full.add(device);
+  return found;
+}
+
+/** その方式で、もう 1 本始めてよいか (ソフトウェアはいつもよい。CPU の本数は `slots` が数える) */
+function underCap(way: HwWay | undefined, manual: boolean): boolean {
+  return (
+    way === undefined || recordsOn(way.device) < deviceCap(way.device, manual)
+  );
+}
+
+/** デバイスの空きを待っている 2 本目からのコーデック (`encode-room.waitQueue`) */
+const waiters = waitQueue();
+
+/**
+ * 2 本目からのコーデックの方式。上限より下の GPU が空くまで待ち、選んだデバイスに数えてから返す
+ * (待ちの列から外れる前に数え、`pump` に先を越されないため)。中止されたら null
+ */
+async function waitWay(
+  codec: HwCodec,
+  uhd: boolean,
+  signal: AbortSignal,
+): Promise<Placed | null> {
+  const self: Waiter = { devices: new Set() };
+  waiters.join(self);
+  try {
+    for (;;) {
+      if (signal.aborted) return null;
+      const found = pickWay(codec, uhd, false, self);
+      if (found !== null)
+        return {
+          codec,
+          way: found.way,
+          held: holdUse(placeOfWay(found.way), "record", { codec }),
+        };
+      await new Promise<void>((resolve) => {
+        const done = () => {
+          off();
+          signal.removeEventListener("abort", done);
+          resolve();
+        };
+        const off = onFreed(done);
+        signal.addEventListener("abort", done, { once: true });
+      });
+    }
+  } finally {
+    waiters.leave(self);
+  }
 }
 
 /** その録画で今生きているジョブ (待ち・実行中) の id。無ければ undefined */
@@ -1035,6 +1299,8 @@ async function runFfmpeg(
   const proc = Bun.spawn(
     [
       config.ffmpeg,
+      // 終わったときのメモリのピークを出させる (`bench: maxrss=`)。録画のエンコードの上限と、ジョブを始める前のメモリの見積もりに使う (`encode-memory.noteJobPeak`)
+      "-benchmark",
       ...buildArgs(input, output, audioType, seek, codec, {
         ...options,
         progress: side.url,
@@ -1058,107 +1324,144 @@ async function runFfmpeg(
   procs.set(jobId, running);
   // 起動する前に中止されていた (同時に動くコーデックの片方が、押されたのと同時に起動した)
   if (canceled.has(jobId)) proc.kill();
-
   /*
-   * 進み具合はエンコードできたコマ数から出す (encodeProgress)。分母はエンコードする前に測った尺、
-   * 分子は `-progress` の `frame=`。入力の読み位置は分母が測れなかったときの
-   * 控えと、詰まった時の見立て用に読み続ける。
-   * /proc の fd は実体のパスで見えるので、シンボリックリンクはここで解決しておく
+   * **出力が増えなくなったら止める** (`stall.stallWatch`)。止めた ffmpeg の出力は捨てるので、後始末を待たずに SIGKILL で終わらせる
+   * (メモリが足りなくなりかけていると、SIGTERM のあとの書き出しも進まない)
    */
-  let inputPath = input;
-  let inputBytes = NaN;
+  const watch = stallWatch(() => {
+    console.error(`[encode] ${stallReason()} (ジョブ ${jobId}、${codec})`);
+    proc.kill("SIGKILL");
+  });
+  // ffmpeg を待つ前に例外になっても、見張りの時計を残さない (残ると終わった ffmpeg を止めようとする)
   try {
-    inputPath = realpathSync(input);
-    inputBytes = statSync(inputPath).size;
-  } catch {
-    // 測れなければ控えが 1 つ減るだけ。エンコードするほうはそのまま進める
-  }
-  const total = expectedFrames(
-    options.probed,
-    inputSkip(seek, options.videoStart),
-    options.smoothMotion === true,
-  );
-  const progress = encodeProgress(total, inputBytes);
-  let inputFd: number | null = null;
-  let inputPos = NaN;
-
-  // 出力し終えた時点の位置。測れなかったときの出来上がりの長さ
-  let outTimeUs = NaN;
-  let percent = 0;
-  let log = "";
-  /** 落ちた理由を読むための末尾。CM 検出が読む行 (`Duration:`) は入れない */
-  const tail: string[] = [];
-
-  const onProgress = (block: Record<string, string>) => {
-    const at = Number(block["out_time_us"]);
-    if (Number.isFinite(at) && at > 0) outTimeUs = at;
-
-    if (inputFd === null) inputFd = findInputFd(proc.pid, inputPath);
-    if (inputFd !== null) {
-      const pos = readInputPos(proc.pid, inputFd);
-      // 読み終えると ffmpeg は fd を閉じる。最後に見えた位置 (≒末尾) を
-      // 保ったまま、念のため次の刻みから探し直す
-      if (Number.isFinite(pos)) inputPos = pos;
-      else inputFd = null;
+    /*
+     * 進み具合はエンコードできたコマ数から出す (encodeProgress)。分母はエンコードする前に測った尺、
+     * 分子は `-progress` の `frame=`。入力の読み位置は分母が測れなかったときの
+     * 控えと、詰まった時の見立て用に読み続ける。
+     * /proc の fd は実体のパスで見えるので、シンボリックリンクはここで解決しておく
+     */
+    let inputPath = input;
+    let inputBytes = NaN;
+    try {
+      inputPath = realpathSync(input);
+      inputBytes = statSync(inputPath).size;
+    } catch {
+      // 測れなければ控えが 1 つ減るだけ。エンコードするほうはそのまま進める
     }
-    const p = progress(Date.now(), inputPos, block, percent);
-    percent = p.percent;
-    log = p.log;
-    // 書き戻す間隔はジョブでまとめて空ける (`progressMeter`)
-    report(p, false);
-  };
+    const total = expectedFrames(
+      options.probed,
+      inputSkip(seek, options.videoStart),
+      options.smoothMotion === true,
+    );
+    const progress = encodeProgress(total, inputBytes);
+    let inputFd: number | null = null;
+    let inputPos = NaN;
 
-  const readProgress = (async () => {
-    let block: Record<string, string> = {};
-    for await (const line of lines(progressPipe)) {
-      const sep = line.indexOf("=");
-      if (sep === -1) continue;
-      block[line.slice(0, sep)] = line.slice(sep + 1).trim();
-      if (block["progress"] === undefined) continue;
-      onProgress(block);
-      block = {};
-    }
-  })();
+    // 出力し終えた時点の位置。測れなかったときの出来上がりの長さ
+    let outTimeUs = NaN;
+    let percent = 0;
+    let log = "";
+    /** 落ちた理由を読むための末尾。CM 検出が読む行 (`Duration:`) は入れない */
+    const tail: string[] = [];
+    /** `-benchmark` の行。終わったジョブの速さを測った値に混ぜる (`measure-store.noteJobSpeed`) */
+    const bench: string[] = [];
 
-  const readStderr = (async () => {
-    for await (const line of lines(proc.stderr as ReadableStream<Uint8Array>)) {
-      if (reader?.line(line) === true) continue;
-      if (line === "") continue;
-      tail.push(line);
-      if (tail.length > 40) tail.shift();
-    }
-  })();
+    const onProgress = (block: Record<string, string>) => {
+      watch.block(block);
+      const at = Number(block["out_time_us"]);
+      if (Number.isFinite(at) && at > 0) outTimeUs = at;
 
-  const onStdout = reader?.onStdout;
-  const readStdout = (async () => {
-    if (onStdout === undefined) return;
-    let broken = false;
-    for await (const chunk of chunks(
-      proc.stdout as ReadableStream<Uint8Array>,
-    )) {
-      if (broken) continue;
-      try {
-        onStdout(chunk);
-      } catch (error) {
-        /*
-         * ロゴの点付けが壊れても**エンコードするほうは止めない**。読み捨てて続けると、届いた枠の数が
-         * コマの数と合わなくなり、ロゴを使わずに決める (`cm.openCm`)
-         */
-        broken = true;
-        console.error(`[cm] ロゴの枠を読めなくなりました: ${error}`);
+      if (inputFd === null) inputFd = findInputFd(proc.pid, inputPath);
+      if (inputFd !== null) {
+        const pos = readInputPos(proc.pid, inputFd);
+        // 読み終えると ffmpeg は fd を閉じる。最後に見えた位置 (≒末尾) を
+        // 保ったまま、念のため次の刻みから探し直す
+        if (Number.isFinite(pos)) inputPos = pos;
+        else inputFd = null;
       }
-    }
-  })();
+      const p = progress(Date.now(), inputPos, block, percent);
+      percent = p.percent;
+      log = p.log;
+      // 書き戻す間隔はジョブでまとめて空ける (`progressMeter`)
+      report(p, false);
+    };
 
-  const [code] = await Promise.all([
-    proc.exited,
-    readStdout,
-    readStderr,
-    readProgress,
-  ]);
-  running.delete(proc);
-  report({ percent: code === 0 ? 1 : percent, etaMs: null, log }, true);
-  return { code, stderrTail: failureReason(tail.join("\n")), outTimeUs };
+    const readProgress = (async () => {
+      let block: Record<string, string> = {};
+      for await (const line of lines(progressPipe)) {
+        const sep = line.indexOf("=");
+        if (sep === -1) continue;
+        block[line.slice(0, sep)] = line.slice(sep + 1).trim();
+        if (block["progress"] === undefined) continue;
+        onProgress(block);
+        block = {};
+      }
+    })();
+
+    const readStderr = (async () => {
+      for await (const line of lines(
+        proc.stderr as ReadableStream<Uint8Array>,
+      )) {
+        if (reader?.line(line) === true) continue;
+        if (line === "") continue;
+        if (line.startsWith("bench:")) {
+          bench.push(line);
+          const rss = parseMaxrss(line);
+          if (rss !== null) noteJobPeak(rss, options.uhd === true, true);
+          continue;
+        }
+        tail.push(line);
+        if (tail.length > 40) tail.shift();
+      }
+    })();
+
+    const onStdout = reader?.onStdout;
+    const readStdout = (async () => {
+      if (onStdout === undefined) return;
+      let broken = false;
+      for await (const chunk of chunks(
+        proc.stdout as ReadableStream<Uint8Array>,
+      )) {
+        if (broken) continue;
+        try {
+          onStdout(chunk);
+        } catch (error) {
+          /*
+           * ロゴの点付けが壊れても**エンコードするほうは止めない**。読み捨てて続けると、届いた枠の数が
+           * コマの数と合わなくなり、ロゴを使わずに決める (`cm.openCm`)
+           */
+          broken = true;
+          console.error(`[cm] ロゴの枠を読めなくなりました: ${error}`);
+        }
+      }
+    })();
+
+    const [code] = await Promise.all([
+      proc.exited,
+      readStdout,
+      readStderr,
+      readProgress,
+    ]);
+    running.delete(proc);
+    report({ percent: code === 0 ? 1 : percent, etaMs: null, log }, true);
+    return {
+      code,
+      stderrTail: watch.stalled
+        ? stallReason()
+        : proc.signalCode === "SIGKILL"
+          ? "ffmpeg が強制終了されました (SIGKILL)。メモリが足りなくなった OS が止めたときなどに起きます"
+          : failureReason(tail.join("\n")),
+      outTimeUs,
+      bench: parseBenchmark(bench.join("\n")),
+      /**
+       * SIGKILL で終わった。出力が増えなくなって止めたか、外から止められた (メモリが足りなくなった OS が止めたときなど)。
+       * どちらも同じ録画で起こし直すと同じことになりやすいので、ほかの方式では試さない (`encodeWays`)
+       */
+      killed: watch.stalled || proc.signalCode === "SIGKILL",
+    };
+  } finally {
+    watch.stop();
+  }
 }
 
 /** エンコードするときと同じ入力の前の引数 (先頭を捨てる `-ss` と、前の番組を越えて本編まで探る長さ `lead`)。CM 検出で読み直すときもコマの並びを揃える */
@@ -1231,8 +1534,32 @@ function clearScratch(input: string): void {
  */
 function scratchPath(input: string, suffix: string): string {
   const path = `${scratchBase(input)}${suffix}`;
-  mkdirSync(dirname(path), { recursive: true });
+  // 保存先の中なら `storage.ensureDir` を通す (繋がらなければ作らない)。元の TS の置き場の側は今までどおり作る
+  if (within(config.encodedDir, dirname(path))) ensureDir(dirname(path));
+  else mkdirSync(dirname(path), { recursive: true });
   return path;
+}
+
+/**
+ * **保存先に繋がらないので、ジョブを失敗にせず待ち行列に戻す** (`storage.StorageUnreachable`)。取り出した回数 (`attempts`) も戻す。
+ * 待ち行列のジョブは、繋がるまで `pump` が始めない
+ */
+function requeueForStorage(jobId: number): void {
+  orm()
+    .update(encodeJobs)
+    .set({
+      state: "queued",
+      phase: "encode",
+      percent: 0,
+      eta_ms: null,
+      started_at: null,
+      attempts: sql`MAX(${encodeJobs.attempts} - 1, 0)`,
+    })
+    .where(eq(encodeJobs.id, jobId))
+    .run();
+  console.warn(
+    `[encode] 保存先 (${config.encodedDir}) に繋がらないため、ジョブ ${jobId} を待ち行列に戻しました`,
+  );
 }
 
 /** スクランブルを復号した作業ファイル (`descramble`) */
@@ -1378,6 +1705,25 @@ function fail(
 }
 
 /**
+ * ジョブの途中で失敗したときに呼ぶ (`runJob`・`runCmJob`・`detectCm`)。**保存先に繋がらなければ失敗にしない。**
+ * 作業ファイルを片付けてから (`cleanup`) `StorageUnreachable` を送出し、`pump` がジョブを待ち行列に戻す (`requeueForStorage`)。
+ * 保存先が外れて読めない・書けないことで落ちたジョブを、繋がったあとにやり直せるようにするため
+ */
+function failOrRequeue(
+  jobId: number,
+  recording: Recording,
+  reason: string,
+  what = "エンコード",
+  cleanup?: () => void,
+): void {
+  if (!reachable()) {
+    cleanup?.();
+    throw new StorageUnreachable();
+  }
+  fail(jobId, recording, reason, what);
+}
+
+/**
  * 中止で終わったときの後始末。
  *
  * 出来かけの作業ファイルだけ捨てて、元の録画には触らない。
@@ -1464,25 +1810,24 @@ function saveCm(recordingId: number, detection: CmDetection): void {
 }
 
 /**
- * **1 本エンコードするときに ffmpeg を起動する順** (`runJob` の `encodeWays`)。GPU の方式 (`hwChain` の順) のあとにソフトウェア
- * (H.265 を除く。`SOFTWARE_CODECS`) で、**どの方式も「素のまま → 先頭を少し捨てて」の 2 回だけ**。
+ * **1 本エンコードするときに ffmpeg を起動する順** (`runJob` の `encodeWays`)。方式の順は選び方が決める (`encode-choice.recordWays`。
+ * `undefined` はソフトウェア)。**どの方式も「素のまま → 先頭を少し捨てて」の 2 回だけ**。
  * 1 回の実行の中の起動し直しはこの並びで尽きる (`encode_jobs.attempts` に数えない理由)
  */
 export function encodeAttempts(
-  codec: HwCodec,
-  hardware: HwWay[],
+  ways: readonly (HwWay | undefined)[],
 ): { seek: number | null; hardware: HwWay | undefined }[] {
-  const ways: (HwWay | undefined)[] = [
-    ...hardware,
-    ...(SOFTWARE_CODECS.includes(codec) ? [undefined] : []),
-  ];
   return ways.flatMap((way) => [
     { seek: null, hardware: way },
     { seek: config.encodeRetrySeek, hardware: way },
   ]);
 }
 
-async function runJob(jobId: number): Promise<void> {
+/**
+ * `start` は `pump` が決めた 1 本目のコーデックの方式 (数えたデバイスごと)。決めていなければ null (GPU を確かめる前に取り出したジョブ)。
+ * 返すのは `pump` が受け持つ (ここで使わなくても `pump` が最後に返す)
+ */
+async function runJob(jobId: number, start: Placed | null): Promise<void> {
   const { signal, recording } = startJob(jobId);
   if (recording === undefined) {
     markFailed(jobId, "録画が見つかりません");
@@ -1490,7 +1835,7 @@ async function runJob(jobId: number): Promise<void> {
   }
   const input = encodeSource(recording);
   if (input === null) {
-    fail(jobId, recording, "元の TS がありません");
+    failOrRequeue(jobId, recording, "元の TS がありません");
     return;
   }
   /*
@@ -1498,12 +1843,12 @@ async function runJob(jobId: number): Promise<void> {
    * 始めても ffmpeg が読めずに落ちるだけ。前のエンコード済みは、どこで落ちても残る (下の置き換え)
    */
   if (!existsSync(input)) {
-    fail(jobId, recording, "元の TS が見つかりません");
+    failOrRequeue(jobId, recording, "元の TS が見つかりません");
     return;
   }
   // 映像の無い録画 (ラジオ・データ放送の局) はエンコードしない。元の TS のまま観る画面で再生する (`recorder.finish`)
   if (!recordedMedia(input, aribServiceId(recording.service_id)).video) {
-    fail(jobId, recording, NO_VIDEO);
+    failOrRequeue(jobId, recording, NO_VIDEO);
     return;
   }
 
@@ -1518,7 +1863,7 @@ async function runJob(jobId: number): Promise<void> {
   emit("recordings");
 
   /*
-   * **エンコードするコーデックを先に決める。** H.265 は GPU でだけエンコードする (`SOFTWARE_CODECS`) ので、
+   * **エンコードするコーデックを先に決める。** 録画の H.265 は GPU でだけエンコードする (`SOFTWARE_CODECS`) ので、
    * いま H.265 をエンコードできる GPU が無ければ (抜いた・設定で外した) H.265 は飛ばし、
    * H.265 しか選んでいなければここで失敗にする。復号より前に決めるのは、作れないと分かっている
    * 再エンコードで復号に時間を掛けないため (元の TS は残るので、GPU を戻せば作り直せる)。
@@ -1533,10 +1878,10 @@ async function runJob(jobId: number): Promise<void> {
    */
   const chosen = settings().codecs;
   if (chosen.length === 0) {
-    fail(jobId, recording, NO_CODEC);
+    failOrRequeue(jobId, recording, NO_CODEC);
     return;
   }
-  const hevcReady = hwChain("hevc", settings().hwAllow).length > 0;
+  const hevcReady = hwChain("hevc").length > 0;
   if (chosen.includes("hevc") && !hevcReady && chosen.length > 1) {
     console.warn(
       `[encode] H.265 をエンコードできる GPU が無いため、H.265 は飛ばします (録画 ${recording.id})`,
@@ -1544,13 +1889,16 @@ async function runJob(jobId: number): Promise<void> {
   }
   const codecs = encodeOrder(chosen, hevcReady);
   if (codecs.length === 0) {
-    fail(
+    failOrRequeue(
       jobId,
       recording,
       "H.265 をエンコードできる GPU がありません (H.265 はソフトウェアではエンコードしません)",
     );
     return;
   }
+  // `pump` が決めた方式は、待っている間に設定を変えて 1 本目のコーデックが替わっていれば使わない (2 本目と同じく空きを待って選ぶ)
+  const leadStart = start !== null && start.codec === codecs[0] ? start : null;
+  if (leadStart === null) start?.held.release();
 
   /*
    * **置き場所は出来上がってから決める** (下の `renameSync` の直前)。
@@ -1559,7 +1907,7 @@ async function runJob(jobId: number): Promise<void> {
    * `libraryPath` の「空いているか」がどちらにも空いて見える。
    * いま要るのは置き場所ではなく**フォルダ**だけ
    */
-  mkdirSync(dirname(libraryPath(recording, ".mkv")), { recursive: true });
+  ensureDir(dirname(libraryPath(recording, ".mkv")));
 
   // スクランブルが掛かったまま録れていたら、ここで復号する (scramble.ts)
   /** 後始末で消す作業ファイル。元の TS を置き換えたときは残す側になるので null のまま */
@@ -1576,7 +1924,7 @@ async function runJob(jobId: number): Promise<void> {
     const remuxed = await remuxForEncode(input, recording, signal);
     if (remuxed === null) return finishCanceled(jobId, null);
     if (!remuxed.ok) {
-      fail(jobId, recording, remuxed.reason);
+      failOrRequeue(jobId, recording, remuxed.reason);
       return;
     }
     decoded = remuxed.path;
@@ -1586,30 +1934,45 @@ async function runJob(jobId: number): Promise<void> {
     setPhase(jobId, "descramble", "スクランブルを復号しています");
     const target = decodedPath(input);
     const result = await descramble(input, target, signal);
-    if (!result.ok) {
+    if (!result.ok && !canceled.has(jobId) && !scrambledBody(input)) {
+      /*
+       * **掛かっているのが先頭だけなら、復号できなくても元の TS をエンコードする。** エージェントが鍵をそろえる前に流した
+       * 数秒 (#3431) のために、残りの復号できている番組まで失敗にしない (再エンコードしても毎回同じ失敗になる)。
+       * 掛かったままの先頭の数秒は映像・音声として読めないので、エンコードしたものからは欠ける見込み (実機では確かめていない)。
+       * 画面には出さず、記録に残すだけにする。録画の詳細に出す理由は「失敗した理由」だけで、ここは失敗にしていない。
+       * 復号できなかった理由 (エージェントに繋がらない・断られた) は問わない。どれでも番組の大半は読めるので、エンコードを止めない。
+       * 見るのは中ほどの 20000 パケットだけで、後半だけ掛かったままの TS は見分けない
+       * (先頭が掛かっていなければ、前から復号に回さずにエンコードしていた。`isScrambled` も先頭だけを見る)
+       */
+      removeIfExists(target);
+      console.warn(
+        `[encode] 先頭のスクランブルを復号できなかったため、そのままエンコードします (録画 ${recording.id}): ${result.error}`,
+      );
+    } else if (!result.ok) {
       removeIfExists(target);
       // 中止で切ったときは失敗にしない。下の後始末で canceled として終える
       if (canceled.has(jobId)) return finishCanceled(jobId, target);
       // 有料の番組が、カードは読めているのに掛かったまま。その局は次の回から録らない (`contracts.noteStillScrambled`)
       if (result.stillScrambled === true && paidRecording(recording))
         noteStillScrambled(recording.service_id, result.cardId ?? null);
-      fail(
+      failOrRequeue(
         jobId,
         recording,
         `スクランブルを復号できませんでした: ${result.error}`,
       );
       return;
-    }
-    // 元の TS を残すかは録画ごとではなく全体設定 (settings.keepOriginal)
-    decodedBy = result.agent ?? null;
-    // 取り込んだ TS (ユーザーのファイル) は置き換えない (`source.ownsTs`)。取り込みは掛かったままの TS を入れないので、ここへは来ない
-    if (settings().keepOriginal && ownsTs(recording)) {
-      // 元の TS を残す設定なら、残すのは復号できたほうだけにする。
-      // 掛かったままの TS を取っておいても、あとから復号できる保証は無い
-      renameSync(target, input);
     } else {
-      decoded = target;
-      sourceTs = target;
+      // 元の TS を残すかは録画ごとではなく全体設定 (settings.keepOriginal)
+      decodedBy = result.agent ?? null;
+      // 取り込んだ TS (ユーザーのファイル) は置き換えない (`source.ownsTs`)。取り込みは掛かったままの TS を入れないので、ここへは来ない
+      if (settings().keepOriginal && ownsTs(recording)) {
+        // 元の TS を残す設定なら、残すのは復号できたほうだけにする。
+        // 掛かったままの TS を取っておいても、あとから復号できる保証は無い
+        renameSync(target, input);
+      } else {
+        decoded = target;
+        sourceTs = target;
+      }
     }
   }
   /*
@@ -1677,6 +2040,16 @@ async function runJob(jobId: number): Promise<void> {
   // 尺と毎秒コマ数は進み具合の分母にもなる (encodeProgress。下で probed に渡す)
   const measured = await probeVideo(sourceTs);
   /*
+   * **エンコーダを測る素材が無ければ、ここで切り出す** (`measure-material.ts`)。復号したあとなので、スクランブルが掛かったまま
+   * 録れた録画からも取れる。切り出せなくてもエンコードは続ける
+   */
+  if (
+    !tlv &&
+    wantsMaterial({ duration: measured.duration, uhd }) &&
+    (await cutMaterial(sourceTs, signal))
+  )
+    sendMeasureSignal("material");
+  /*
    * 4K の局はプログレッシブなので、フィールドを数えずに入力のコマ数のまま出す (59.94 コマなら 60 コマ。`fps` の列も 60)。
    * 実測 (`measureSmoothMotion`) はインタレの放送の 24p 系・30p を見分けるためのもの
    */
@@ -1700,7 +2073,44 @@ async function runJob(jobId: number): Promise<void> {
     sourceTs,
     encodeOptions.probeLead ?? 0,
   );
-  encodeOptions.audioStreams = liveAudio.map((audio) => audio.index);
+  /*
+   * **先頭の探りで中身のあった音声から、中身の無い音声を外す** (#3618。`late-audio.usableAudio`)。読むのは先頭の探りと同じ範囲
+   * (`ts-probe.probeSize`。多くて約 270 MB) だけで、録画全体は待たない。毎秒 0.5 MB しか読めない共有では、録画全体を読むまで
+   * エンコードの始まりが何時間も遅れるため。ここで外した音声にあとから中身が来ていれば、途中から現れる音声として足す (下の `lateFound`)。
+   * 先頭の探りで分からなければ全部使う (`audioStreams` を渡さない)
+   */
+  let usable = liveAudio;
+  if (!tlv && liveAudio.length > 0) {
+    const head = await scanAudioEs(
+      sourceTs,
+      signal,
+      probeSize(encodeOptions.probeLead ?? 0),
+    ).catch((error: unknown) => {
+      console.error(
+        `[encode] 録画の先頭の音声を読めませんでした。先頭の探りの音声でエンコードします: ${error}`,
+      );
+      return { found: [], empty: [] };
+    });
+    if (canceled.has(jobId)) return finishCanceled(jobId, decoded);
+    usable = usableAudio(liveAudio, head);
+    if (usable.length < liveAudio.length)
+      console.warn(
+        `[encode] 先頭で中身の無い音声 (PID ${liveAudio
+          .filter((audio) => !usable.includes(audio))
+          .map((audio) => audio.pid)
+          .join(", ")}) を外してエンコードします (録画 ${recording.id})`,
+      );
+  }
+  if (liveAudio.length > 0)
+    encodeOptions.audioStreams = usable.map((audio) => audio.index);
+  /*
+   * CM 検出の無音は、エンコードする 1 本目の音声で測る (`cm-scan` の既定は音声の 1 本目)。1 本目が中身の無い音声だと、
+   * 無音を測る出力もエンコードする出力と同じく書き出さずに溜め続ける。中身のある音声が 1 本も無ければ CM を探さない
+   */
+  const silent = encodeOptions.audioStreams?.length === 0;
+  const firstAudio = encodeOptions.audioStreams?.[0];
+  const silenceAudio =
+    firstAudio === undefined ? {} : { audioStream: `0:a:${firstAudio}` };
   // 映像が出るまでの音声だけの区間。先頭から捨てて 0 秒から始める
   encodeOptions.videoStart = await probeLeadIn(
     sourceTs,
@@ -1712,16 +2122,8 @@ async function runJob(jobId: number): Promise<void> {
    * 画素が横長なら、正方形に直した大きさでエンコードする (地上波の HD は 1440x1080 の SAR 4:3)。
    * **もともと正方形なら渡さない**。同じ大きさへの scale は仕事が増えるだけ
    */
-  if (
-    Number.isFinite(measured.width) &&
-    Number.isFinite(measured.height) &&
-    measured.sar !== 1
-  ) {
-    const width = Math.round((measured.width * measured.sar) / 2) * 2;
-    if (width > 0 && width !== measured.width) {
-      encodeOptions.displaySize = { width, height: measured.height };
-    }
-  }
+  const displaySize = squareSize(measured);
+  if (displaySize !== undefined) encodeOptions.displaySize = displaySize;
 
   if (canceled.has(jobId)) return finishCanceled(jobId, decoded);
 
@@ -1816,7 +2218,7 @@ async function runJob(jobId: number): Promise<void> {
    * 録画開始直後の数百 ms だけ壊れている録画は、これでエンコードできる (buildArgs のコメント)。
    * 別の理由での失敗もここに来るが、もう一度同じ理由で落ちるだけなので無害。
    *
-   * **GPU でエンコードするときは、その 2 回とも落ちたら次の方式 (`hwChain` の順。最後はソフトウェア) で
+   * **その 2 回とも落ちたら次の方式 (`encode-choice.recordWays` の順。H.265 のほかはソフトウェアも入る) で
    * 同じ 2 回をやり直す。** 起動時の試しのエンコードは通っても、素材しだいで落ちることは
    * ありうる (ドライバの対応していない大きさなど)。GPU で落ちただけで録画が
    * 失敗になるのは避けたい。GPU の失敗は初期化で落ちるので、やり直しは速い
@@ -1830,34 +2232,64 @@ async function runJob(jobId: number): Promise<void> {
     extra: {
       analysis: boolean;
     },
+    placed: Placed,
   ) => {
     const software = SOFTWARE_CODECS.includes(codec);
     /*
+     * 試す順は選び方が決める (`encode-choice.recordSteps`。手で選んだもの、無ければ測った結果)。先頭は始める前に決めた方式 (`placed`。
+     * 1 本目のコーデックは `pump` が決めたもの、2 本目からはデバイスの空きを待って取ったもの)。
      * **4K の局の AV1 は GPU を使わない。** GPU の経路は 8 ビット (nv12) で組んであり、2160p・10 ビットのまま GPU に渡す組み方を
      * 確かめていない。H.264・H.265 は 1080p の 8 ビットに縮めてから渡すので、今までどおり GPU を使う
      */
-    const attempts = encodeAttempts(
-      codec,
-      uhd && codec === "av1"
+    const { steps, manual } = recordSteps(codec, uhd);
+    const ways =
+      steps.length === 0
         ? []
-        : hwChain(codec, settings().hwAllow, hwTurn++),
-    );
+        : [
+            placed.way,
+            ...steps
+              .flatMap((s) => s.ways)
+              .filter((way) => !sameWay(way, placed.way)),
+          ];
+    /*
+     * 方式ごとに 2 回。次の方式へ替えるときは、上限より下の GPU (かソフトウェア) を先に試し、無ければ上限に達した GPU も試す
+     * (今までは許した GPU を全部試していたので、それより失敗しやすくしない)。数えたデバイスは替えた先へ移す (上限を超えてもよい)
+     */
+    const attempts = (function* () {
+      const remaining = [...ways];
+      while (remaining.length > 0) {
+        const way = remaining.shift();
+        placed.held.move(placeOfWay(way));
+        yield* encodeAttempts([way]);
+        const room = remaining.findIndex((w) => underCap(w, manual));
+        if (room > 0) remaining.unshift(...remaining.splice(room, 1));
+      }
+    })();
     const report = meter.part(codec);
-    let result = { code: -1, stderrTail: "", outTimeUs: 0 };
+    let result: Awaited<ReturnType<typeof runFfmpeg>> = {
+      code: -1,
+      stderrTail: "",
+      outTimeUs: 0,
+      bench: null,
+      killed: false,
+    };
     let found: Scan | null = null;
     let skip = 0;
     /** 最後に起動した ffmpeg の方式 (GPU でなければ undefined)。仕上げで入れ物を書き直すかを決める (`finish`) */
     let hardware: HwWay | undefined;
-    for (const [i, attempt] of attempts.entries()) {
+    let i = -1;
+    /** 1 つ前に起動した方式 */
+    let before: HwWay | undefined;
+    for (const attempt of attempts) {
+      i++;
       if (i > 0) {
         if (canceled.has(jobId)) break;
         /*
-         * ffmpeg の起動し直しは `encode_jobs.attempts` に数えない。あれはジョブを取り出した回数で、上限 (`encodeMaxAttempts`)
+         * ffmpeg の起動し直しは `encode_jobs.attempts` に数えない。あれはジョブを取り出した回数で、上限 (`ENCODE_MAX_ATTEMPTS`)
          * はジョブのやり直しにだけ当てる。1 回の実行の中の起動し直しは `encodeAttempts` の並び (方式ごとに 2 回) で尽きるので、上限は要らない。
          * 数えると、コーデックをいくつも選んで GPU からソフトウェアへ切り替えた 1 回の実行だけで上限に届き、
          * その実行の途中でポッドが止まると、起動したときに 1 度もやり直さずに失敗にしてしまう
          */
-        const before = attempts[i - 1]!.hardware;
         if (attempt.hardware !== before) {
           setStep(
             jobId,
@@ -1865,11 +2297,13 @@ async function runJob(jobId: number): Promise<void> {
           );
         }
       }
+      before = attempt.hardware;
       skip = inputSkip(attempt.seek, encodeOptions.videoStart);
       hardware = attempt.hardware;
       // ロゴの点は読むたびに一から数える (落ちた回の途中までを持ち越さない)
       const want = extra.analysis ? reading?.want() : undefined;
-      const reader = want === undefined ? undefined : scanReader(want);
+      const reader =
+        want === undefined ? undefined : scanReader(want, silenceAudio);
       // 起動できずに例外になったときも、書き出しの一時フォルダは片付ける
       const pending = runFfmpeg(
         jobId,
@@ -1893,18 +2327,32 @@ async function runJob(jobId: number): Promise<void> {
       if (result.code === 0) {
         if (reader !== undefined)
           found = reader.result(0, "", measured.duration - skip);
+        // 終わったジョブの速さと CPU 秒を、測った値に混ぜる。4K の局は測らないので混ぜない。CM を探す出力も一緒に出した回は
+        // 速さと CPU 秒にそのぶんが入るので混ぜない
+        if (!uhd && want === undefined && result.bench !== null)
+          noteJobSpeed({
+            codec,
+            encoder: attempt.hardware?.device ?? "software",
+            kind: attempt.hardware?.kind ?? "software",
+            seconds: measured.duration - skip,
+            rtime: result.bench.rtime,
+            cpu: result.bench.utime + result.bench.stime,
+          });
         break;
       }
       // 落ちた回の書き出しは捨てる (一時ファイルを片付けるだけ)
       reader?.result(result.code, "");
+      // 止めた・止められた ffmpeg (`killed`) は、先頭を捨てても方式を替えても同じになりやすい。起こし直さずに落ちたことにする (#3618)
+      if (result.killed) break;
     }
     /** 映像まで読めたか。探さずに再エンコードしたら音だけ読み直す */
     let video = true;
-    // 探さずにエンコードし直すのはソフトウェアで。H.265 はソフトウェアが無いので、いちばん先の GPU で
-    const plain = software ? undefined : attempts[0]?.hardware;
+    // 探さずにエンコードし直すのはソフトウェアで。録画の H.265 はソフトウェアでエンコードしないので、いちばん先の GPU で
+    const plain = software ? undefined : ways[0];
     if (
       result.code !== 0 &&
       extra.analysis &&
+      !result.killed &&
       reading !== null &&
       !canceled.has(jobId) &&
       (software || plain !== undefined)
@@ -1928,6 +2376,7 @@ async function runJob(jobId: number): Promise<void> {
         const audio = await scan(sourceTs, {
           video: false,
           audio: true,
+          ...silenceAudio,
           before: inputArgs(skip, encodeOptions.probeLead ?? 0),
           signal,
           timeoutMs: config.cmDetectTimeout,
@@ -1947,12 +2396,28 @@ async function runJob(jobId: number): Promise<void> {
   const encodeInSlot = async (
     codec: HwCodec,
     extra: Parameters<typeof encodeWays>[2],
+    decided: Placed | null,
   ) => {
     const release = await slots.acquire(jobId, signal);
     if (release === null) return null;
     if (canceled.has(jobId)) {
       release();
       return null;
+    }
+    // 2 本目からは、選んだ GPU が上限より下になるまで待つ (枠は持ったまま。CPU の本数は増えていない)
+    let placed = decided;
+    if (placed === null) {
+      const found = await waitWay(codec, uhd, signal);
+      if (found === null) {
+        release();
+        return null;
+      }
+      if (canceled.has(jobId)) {
+        found.held.release();
+        release();
+        return null;
+      }
+      placed = found;
     }
     /*
      * **段階をエンコードに戻す。** 枠を待っている間に 1 本目が「CM の境目を決めています」(cm) に
@@ -1962,9 +2427,11 @@ async function runJob(jobId: number): Promise<void> {
       setPhase(jobId, "encode", `${codec} でエンコードしています`);
     encoding++;
     try {
-      return await encodeWays(codec, workingOf(codec), extra);
+      return await encodeWays(codec, workingOf(codec), extra, placed);
     } finally {
       encoding--;
+      // このコーデックの ffmpeg が終わったら、数えたデバイスを返す (`pump` と、デバイスの空きを待つほかのコーデックに伝わる)
+      placed.held.release();
       release();
     }
   };
@@ -2028,14 +2495,18 @@ async function runJob(jobId: number): Promise<void> {
 
   /** エンコードする。落ちたら理由を控えて null (ほかのコーデックは止めない) */
   const encodeCodec = async (codec: HwCodec, first: boolean) => {
-    const done = await encodeInSlot(codec, {
-      analysis: first && reading !== null,
-    });
+    const done = await encodeInSlot(
+      codec,
+      { analysis: first && reading !== null && !silent },
+      first ? leadStart : null,
+    );
     if (done === null || canceled.has(jobId)) return null;
     if (done.result.code !== 0) {
       failures.push({ codec, reason: done.result.stderrTail });
       return null;
     }
+    // 1 本エンコードし終えた。前の起動で落ちたときの上限を外す
+    noteJobDone();
     return done;
   };
 
@@ -2061,28 +2532,34 @@ async function runJob(jobId: number): Promise<void> {
 
   /*
    * **途中から現れる音声 (野球中継の副音声など。`late-audio.ts`)。** エンコードと並行して録画全体を読み、
-   * 先頭の探りで中身の無かった音声を探す。見つけた音声は仕上げ (`finish`) で、本編の物差し (先頭から捨てた長さ) に
-   * 合わせて音声だけ Opus にし、チャプターと一緒に足す。4K の局の録画 (`.mmts`) は MP4 に詰め替えたものが入力で、
-   * 音声は MPT の 1 本だけなので読まない。失敗しても足さないだけ
+   * エンコードする ffmpeg が使わない音声 (先頭の探りで中身の無かったもの・上で外したもの) のうち、録画全体で中身のあるものを探す。
+   * 見つけた音声は仕上げ (`finish`) で、本編の物差し (先頭から捨てた長さ) に合わせて音声だけ Opus にし、チャプターと一緒に足す。
+   * 4K の局の録画 (`.mmts`) は MP4 に詰め替えたものが入力で、音声は MPT の 1 本だけなので読まない。先頭の探りで分からなければ探さない。
+   * 失敗しても足さないだけ
    */
   const lateStop = new AbortController();
   const lateSignal = AbortSignal.any([signal, lateStop.signal]);
-  const lateFound: Promise<LateAudio[]> = tlv
-    ? Promise.resolve([])
-    : findLateAudio(sourceTs, {
-        live: liveAudio,
-        formatStart: measured.formatStart,
-        programStart: encodeOptions.probeLead ?? 0,
-        programEnd:
-          (encodeOptions.probeLead ?? 0) + programSpan(recording).programLength,
-        audios: recording.audios ?? [],
-        signal: lateSignal,
-      }).catch((error: unknown) => {
-        console.error(
-          `[encode] 途中から現れる音声を探せませんでした。足さずに置きます: ${error}`,
-        );
-        return [];
-      });
+  const lateFound: Promise<LateAudio[]> =
+    tlv || liveAudio.length === 0
+      ? Promise.resolve([])
+      : scanAudioEs(sourceTs, lateSignal)
+          .then((scan) =>
+            findLateAudio(scan, {
+              live: usable,
+              formatStart: measured.formatStart,
+              programStart: encodeOptions.probeLead ?? 0,
+              programEnd:
+                (encodeOptions.probeLead ?? 0) +
+                programSpan(recording).programLength,
+              audios: recording.audios ?? [],
+            }),
+          )
+          .catch((error: unknown) => {
+            console.error(
+              `[encode] 途中から現れる音声を探せませんでした。足さずに置きます: ${error}`,
+            );
+            return [];
+          });
   /** 先頭から捨てた長さごとの、足す音声。コーデックが違っても捨てた長さが同じなら 1 回だけエンコードする */
   const lateBySkip = new Map<number, Promise<ExtraAudio[]>>();
   const lateTracks = (skip: number): Promise<ExtraAudio[]> => {
@@ -2120,9 +2597,13 @@ async function runJob(jobId: number): Promise<void> {
   };
   /** エンコードしたものに入っている音声の本数 (`buildArgs`)。足す音声はこの後ろに並ぶ */
   const liveCount = encodeOptions.audioStreams?.length ?? 0;
-  // デュアルモノは 1 本目を左右 2 本に割る (中身のある音声が分からなくても 2 本)
+  // デュアルモノは 1 本目を左右 2 本に割る (中身のある音声が分からなくても 2 本)。中身のある音声が 1 本も無ければ 0 本
   const mainAudios =
-    recording.audio_type === DUAL_MONO ? Math.max(liveCount, 1) + 1 : liveCount;
+    encodeOptions.audioStreams?.length === 0
+      ? 0
+      : recording.audio_type === DUAL_MONO
+        ? Math.max(liveCount, 1) + 1
+        : liveCount;
 
   /**
    * 1 本目。CM を一緒に探し、エンコードし終えたら境目を決め、仕上げる。ほかのコーデックはこれが終わるのを待ってから
@@ -2192,19 +2673,23 @@ async function runJob(jobId: number): Promise<void> {
     cleanup();
     return finishCanceled(jobId, null);
   }
-  /** 失敗の理由。1 本だけ選んでいたらそのまま、いくつも選んでいたらコーデックの名前を添える */
+  /** 失敗の理由。1 本だけ選んでいたらそのまま (ffmpeg が何も出さなかったら null)、いくつも選んでいたらコーデックの名前を添える */
   const failureText = (): string | null =>
     failures.length === 0
       ? null
       : codecs.length === 1
-        ? failures[0]!.reason
+        ? failures[0]!.reason || null
         : failures
             .map(({ codec, reason }) => `${CODEC_LABEL[codec]}: ${reason}`)
             .join("\n");
   // 前のもの (`previous`) には触らずに終える
   if (made.length === 0) {
     cleanup();
-    fail(jobId, recording, failureText() ?? "エンコードできませんでした");
+    failOrRequeue(
+      jobId,
+      recording,
+      failureText() ?? "エンコードできませんでした",
+    );
     return;
   }
 
@@ -2221,6 +2706,14 @@ async function runJob(jobId: number): Promise<void> {
    * データ放送の変化ログだけは、新しいものに無ければ書かない (`saveRecordedBml`) ので、前のものを消しておく
    * (先頭を捨てた長さが変わると位置がずれる)。置けなければ (Windows で前のものを開いているなど) そのコーデックは落ちたものと同じに扱う。1 本も置けなければ前のものを全部残す
    */
+  /*
+   * **置き換える直前 (前のものを消す前) に、保存先に繋がっているかを確かめ直す。** エンコードしている間に外れていたら、
+   * 作りかけを捨ててジョブを待ち行列に戻す (`requeueForStorage`)。前のものには触らない
+   */
+  if (!reachable()) {
+    cleanup();
+    throw new StorageUnreachable();
+  }
   const placed: (Made & { path: string })[] = [];
   for (const m of made) {
     const path = encodedPath(recording, m.codec);
@@ -2242,7 +2735,7 @@ async function runJob(jobId: number): Promise<void> {
   const failure = failureText();
   if (placed.length === 0) {
     removeIfExists(decoded);
-    fail(jobId, recording, failure ?? "エンコードできませんでした");
+    failOrRequeue(jobId, recording, failure ?? "エンコードできませんでした");
     return;
   }
 
@@ -2477,7 +2970,7 @@ async function runCmJob(jobId: number): Promise<void> {
     return;
   }
   if (recording.cm_kept !== null) {
-    fail(jobId, recording, CM_CUT_ALREADY, what);
+    failOrRequeue(jobId, recording, CM_CUT_ALREADY, what);
     return;
   }
   // 掛かったままの元の TS は復号しない (エンコードするジョブの仕事)。エンコードしたものがあればそちらを読む
@@ -2490,7 +2983,7 @@ async function runCmJob(jobId: number): Promise<void> {
     files.length === 0 &&
     !recordedMedia(raw, aribServiceId(recording.service_id)).video
   ) {
-    fail(jobId, recording, NO_VIDEO_CM, what);
+    failOrRequeue(jobId, recording, NO_VIDEO_CM, what);
     return;
   }
   /*
@@ -2505,7 +2998,7 @@ async function runCmJob(jobId: number): Promise<void> {
     const remuxed = await remuxForEncode(raw, recording, signal);
     if (remuxed === null) return finishCanceled(jobId, null);
     if (!remuxed.ok) {
-      fail(jobId, recording, remuxed.reason, what);
+      failOrRequeue(jobId, recording, remuxed.reason, what);
       return;
     }
     scratch = remuxed.path;
@@ -2532,7 +3025,12 @@ async function detectCm(
   const what = "CM 検出";
   const input = ts ?? files[0];
   if (input === undefined) {
-    fail(jobId, recording, "CM 検出に使えるファイルがありません", what);
+    failOrRequeue(
+      jobId,
+      recording,
+      "CM 検出に使えるファイルがありません",
+      what,
+    );
     return;
   }
   emit("recordings");
@@ -2561,7 +3059,7 @@ async function detectCm(
       probeVideo(files[0]),
     ]);
     if (whole.duration - skip - made.duration > CUT_SHORTER) {
-      fail(jobId, recording, CM_CUT_ALREADY, what);
+      failOrRequeue(jobId, recording, CM_CUT_ALREADY, what);
       return;
     }
   }
@@ -2606,7 +3104,7 @@ async function detectCm(
       });
       if (canceled.has(jobId)) return finishCanceled(jobId, null);
       if (found.code !== 0) {
-        fail(
+        failOrRequeue(
           jobId,
           recording,
           `読み込みに失敗しました (code ${found.code}): ${found.stderr}`,
@@ -2624,7 +3122,7 @@ async function detectCm(
     }
   } catch (error) {
     if (canceled.has(jobId)) return finishCanceled(jobId, null);
-    fail(jobId, recording, String(error), what);
+    failOrRequeue(jobId, recording, String(error), what);
     return;
   }
   setStep(jobId, `CM ${detection.cm.length} 箇所 (${detection.note})`);
@@ -2654,7 +3152,7 @@ async function detectCm(
       }
       if (code !== 0 || !existsSync(output)) {
         discard();
-        fail(
+        failOrRequeue(
           jobId,
           recording,
           `チャプターを書き直せませんでした (code ${code})`,
@@ -2663,6 +3161,8 @@ async function detectCm(
         return;
       }
     }
+    // 置き換える直前に保存先を確かめ直す。外れていれば書いたもの (`.post`) を捨てて待ち行列に戻す (`requeueForStorage`)
+    if (!reachable()) throw new StorageUnreachable();
     for (const [i, file] of files.entries()) renameSync(outputs[i]!, file);
   } finally {
     // 例外のときも書きかけ (`.post`) を残さない。片付け (`files.orphan`) も消すが、消すのは書いてから 1 時間経ったあと (`files.SETTLE`)
@@ -2733,36 +3233,150 @@ function progressReporter(
 const importedFirstEncode = sql`(SELECT ${recordings.imported_ts} IS NOT NULL FROM ${recordings} WHERE ${recordings.id} = ${encodeJobs.recording_id})
   AND NOT EXISTS (SELECT 1 FROM encode_jobs AS earlier WHERE earlier.recording_id = ${encodeJobs.recording_id} AND earlier.id < ${encodeJobs.id})`;
 
-/** 次に動かすジョブ (待っているもののうち、取り込んだ録画の最初のジョブを後ろにして id 順) */
-export function nextQueuedJob():
-  { id: number; kind: EncodeKind; attempts: number } | undefined {
+/**
+ * 次に動かすジョブ (待っているもののうち、取り込んだ録画の最初のジョブを後ろにして id 順)。
+ * `skipped` は、デバイスかメモリの空き待ちでこの回は飛ばしたジョブの録画 (同じ録画のほかのジョブも飛ばす)。
+ * `cmOnly` なら CM 検出のジョブだけ (録画のエンコードをこの回は始められないとき。`pump`)
+ */
+export function nextQueuedJob(
+  skipped: readonly number[] = [],
+  cmOnly = false,
+):
+  | { id: number; kind: EncodeKind; attempts: number; recordingId: number }
+  | undefined {
   return orm()
     .select({
       id: encodeJobs.id,
       kind: encodeJobs.kind,
       attempts: encodeJobs.attempts,
+      recordingId: encodeJobs.recording_id,
     })
     .from(encodeJobs)
-    .where(eq(encodeJobs.state, "queued"))
+    .where(
+      and(
+        eq(encodeJobs.state, "queued"),
+        notInArray(encodeJobs.recording_id, [...skipped]),
+        cmOnly ? eq(encodeJobs.kind, "cm") : undefined,
+      ),
+    )
     .orderBy(importedFirstEncode, encodeJobs.id)
     .limit(1)
     .get();
 }
 
+/** 1 つのエンコードのジョブを取り出す上限。プロセスごと落とすジョブでキューを塞がないため。1 回の実行で ffmpeg を起動し直したぶんは数えない */
+export const ENCODE_MAX_ATTEMPTS = 5;
+
 /**
- * 枠の空きぶんだけキューを消化する。録画完了時と定期 tick の両方から呼ばれる。
- * 空きは ffmpeg の本数で数え、動き出したジョブの 2 本目以降のコーデックが枠を待っていれば新しいジョブは始めない (`encode-slots.ts`)
+ * 待っているジョブが 4K の局の録画か (`planStart`)。元の TS を同期で読むので、ジョブごとに 1 回だけ読んで覚える。
+ * ジョブが動き出したら外す。待っている間に中止・失敗・削除したジョブは、次の `pump` の先頭で外す (`forgetUhd`)
+ */
+const uhdOfJob = new Map<number, boolean>();
+
+/** もう待っていないジョブを `uhdOfJob` から外す */
+function forgetUhd(): void {
+  if (uhdOfJob.size === 0) return;
+  const queued = new Set(
+    orm()
+      .select({ id: encodeJobs.id })
+      .from(encodeJobs)
+      .where(
+        and(
+          eq(encodeJobs.state, "queued"),
+          inArray(encodeJobs.id, [...uhdOfJob.keys()]),
+        ),
+      )
+      .all()
+      .map((row) => row.id),
+  );
+  for (const id of uhdOfJob.keys()) if (!queued.has(id)) uhdOfJob.delete(id);
+}
+
+/** ジョブの 1 本目のコーデック (`runJob` と同じ決め方)。どのジョブも同じ。選んでいなければ undefined */
+function leadCodec(): HwCodec | undefined {
+  return encodeOrder(settings().codecs, hwChain("hevc").length > 0)[0];
+}
+
+/**
+ * ジョブの 1 本目のコーデックと、4K の局の録画か (`runJob` と同じ決め方)。決められなければ null
+ * (録画・元の TS が無い、コーデックを選んでいない。`runJob` が失敗にする)
+ */
+function planStart(
+  jobId: number,
+  codec: HwCodec | undefined,
+): { codec: HwCodec; uhd: boolean } | null {
+  if (codec === undefined) return null;
+  const known = uhdOfJob.get(jobId);
+  if (known !== undefined) return { codec, uhd: known };
+  const recording = orm()
+    .select(getTableColumns(recordings))
+    .from(recordings)
+    .innerJoin(encodeJobs, eq(encodeJobs.recording_id, recordings.id))
+    .where(eq(encodeJobs.id, jobId))
+    .get();
+  if (recording === undefined) return null;
+  const input = encodeSource(recording);
+  if (input === null || !existsSync(input)) return null;
+  const uhd = encodeInput(input, aribServiceId(recording.service_id)).uhd;
+  uhdOfJob.set(jobId, uhd);
+  return { codec, uhd };
+}
+
+/** 録画のエンコードに使ってよいメモリ (`encode-room.recordBudget`)。その場の変換の 1 本が分からなければ、その場の変換のぶんは引かない */
+function recordMemory(): number {
+  return recordBudget({
+    half: memoryHalf(),
+    transcode: transcodeRss() ?? 0,
+    measure: measuringRss(),
+    lives: liveRssInUse(),
+  });
+}
+
+/**
+ * 枠の空きぶんだけキューを消化する。録画完了時・定期 tick・デバイスが空いたとき (`device-use.onFreed`) に呼ばれる。
+ * 空きは ffmpeg の本数で数え、動き出したジョブの 2 本目以降のコーデックが枠を待っていれば新しいジョブは始めない (`encode-slots.ts`)。
+ *
+ * - **1 本目のコーデックの方式をここで決める** (`pickWay`)。空きを待っている 2 本目からのコーデック (`waitWay`) もデバイスの本数に数え、
+ *   空いたデバイスは先に待っていたコーデックへ回す。選んだ GPU が上限に達しているか、ライブを優先して空けておくなら、
+ *   そのジョブと同じ録画のジョブを飛ばして次のジョブを見る
+ * - **メモリが足りなければ、そこで止める** (後ろのジョブも始めない。前のジョブを追い越して始めない)。動いているジョブが無ければ始める
+ * - 4K の局の録画は同時に `encode-room.UHD_MOST` 本まで (飛ばして次を見る)
+ * - 元の TS を読んで 4K か確かめる (`planStart`) のはジョブごとに 1 回。方式を選べなかった 1080p・4K は、その回は選び直さない。
+ *   飛ばした録画が `encode-room.SKIP_MOST` に達したか、1080p も 4K も始められなければ、CM 検出のジョブだけを見る
+ * - GPU を確かめる前は決めずに取り出す (`runJob` が確かめ終わるのを待ち、デバイスの空きを待って選ぶ)
  */
 export function pump(): void {
+  /*
+   * **保存先に繋がらない間は、どのジョブも始めない** (`storage.reachable`)。待ち行列で待たせ、繋がったら次の周期で始める。
+   * 置く先が無いままエンコードしても置けず、最後の 1 周 (`storage-move.finalPass`) の間に始めると前の保存先に書くため
+   */
+  if (!reachable()) return;
+  forgetUhd();
+  const skipped: number[] = [];
+  // この回で方式を選べなかった 1080p (`false`) と 4K (`true`)。ジョブを始めても空きは増えないので、選び直さない
+  const noWay = new Set<boolean>();
+  let blocked = false;
+  // ジョブを待たせたもの。上限に達していた GPU か、メモリ (`all`)。そこで測っているものを止めさせる
+  const full = new Set<string>();
+  let short = false;
+  const probed = hwEncode().probed;
+  const codec = probed ? leadCodec() : undefined;
+  const cmOnly = () =>
+    recordsClosed({
+      skipped: skipped.length,
+      noHd: noWay.has(false),
+      noUhd: noWay.has(true),
+      uhdRunning: runningUhd.size,
+    });
   while (slots.free()) {
-    const next = nextQueuedJob();
-    if (next === undefined) return;
+    const next = nextQueuedJob(skipped, probed && cmOnly());
+    if (next === undefined) break;
 
     // **試し過ぎたジョブは失敗にする。** プロセスごと落とすジョブは running→queued
     // へ戻り続け、id 順なので毎回ここで先頭に来る。上限を超えたら failed に
     // して後ろを進める。failed の確定は runJob を呼ぶ前なので、直後にまた落ちても
     // 同じジョブを取り直すことはない
-    if (next.attempts >= config.encodeMaxAttempts) {
+    if (next.attempts >= ENCODE_MAX_ATTEMPTS) {
       const recording = orm()
         .select(getTableColumns(recordings))
         .from(recordings)
@@ -2783,6 +3397,42 @@ export function pump(): void {
       continue;
     }
 
+    let plan: { codec: HwCodec; uhd: boolean } | null = null;
+    let way: HwWay | undefined;
+    if (probed && next.kind !== "cm") {
+      plan = planStart(next.id, codec);
+      if (plan !== null) {
+        const refused = admitJob({
+          uhd: plan.uhd,
+          uhdRunning: runningUhd.size,
+          running: runningJobs.size,
+          rss: runningJobs.size > 0 ? runningRss() : 0,
+          estimate: recordEstimate(plan.uhd),
+          budget: recordMemory(),
+        });
+        if (refused === "uhd") {
+          skipped.push(next.recordingId);
+          blocked = true;
+          continue;
+        }
+        if (refused === "memory") {
+          blocked = true;
+          short = true;
+          break;
+        }
+        const found = noWay.has(plan.uhd)
+          ? null
+          : pickWay(plan.codec, plan.uhd, true, null, full);
+        if (found === null) {
+          noWay.add(plan.uhd);
+          skipped.push(next.recordingId);
+          blocked = true;
+          continue;
+        }
+        way = found.way;
+      }
+    }
+
     // 実際に動き出す前に状態を進めておく。次のループが同じジョブを取らないため
     const claimed = orm()
       .update(encodeJobs)
@@ -2794,23 +3444,43 @@ export function pump(): void {
       .where(and(eq(encodeJobs.id, next.id), eq(encodeJobs.state, "queued")))
       .returning({ id: encodeJobs.id })
       .get();
-    if (claimed === undefined) return;
+    if (claimed === undefined) break;
 
     const jobId = next.id;
+    uhdOfJob.delete(jobId);
+    const start: Placed | null =
+      plan === null
+        ? null
+        : {
+            codec: plan.codec,
+            way,
+            held: holdUse(placeOfWay(way), "record", { codec: plan.codec }),
+          };
+    if (plan?.uhd === true) runningUhd.add(jobId);
+    if (next.kind === "cm") runningCm.add(jobId);
     // ジョブの持ち枠。上の `free` で空きを確かめてから同期で取るので、取り損ねることはない
     slots.open(jobId);
     runningJobs.add(jobId);
+    watchPeaks();
+    // 空いている前提でエンコーダを測っていれば、ここで止める (ジョブは待たせない。`encode-measure.ts`)
+    sendMeasureSignal("encode-start");
     // 待機中が動き出したことも伝える。押した直後に何も変わらないと止まって見える
     emit("recordings");
-    void (next.kind === "cm" ? runCmJob(jobId) : runJob(jobId))
-      // 中止したあとの例外は失敗にしない (中止として終える)
+    void (next.kind === "cm" ? runCmJob(jobId) : runJob(jobId, start))
+      // 中止したあとの例外は失敗にしない (中止として終える)。保存先に繋がらなかったものは待ち行列に戻す
       .catch((error) =>
         canceled.has(jobId)
           ? finishCanceled(jobId, null)
-          : markFailed(jobId, String(error)),
+          : error instanceof StorageUnreachable
+            ? requeueForStorage(jobId)
+            : markFailed(jobId, String(error)),
       )
       .finally(() => {
+        start?.held.release();
         runningJobs.delete(jobId);
+        runningUhd.delete(jobId);
+        runningCm.delete(jobId);
+        watchPeaks();
         procs.delete(jobId);
         aborts.delete(jobId);
         canceled.delete(jobId);
@@ -2819,9 +3489,14 @@ export function pump(): void {
         emit("recordings");
         // 持ち枠を返す。空いた枠に次のジョブが入る (`slots` の `onFree` が pump を呼ぶ)
         slots.close(jobId);
+        sendMeasureSignal("encode-end");
       });
   }
+  // 始められるジョブを空き待ちで飛ばした。空いている前提で測っているものと、待たせたデバイスで測っているものを止める (`encode-measure.ts`)
+  if (blocked) sendMeasureSignal("encode-blocked", short ? "all" : full);
 }
+// デバイスが空いたら (録画のエンコード・ライブ・その場の変換・測る ffmpeg が終わった)、飛ばしたジョブを始められるか見直す
+onFreed(() => pump());
 
 /**
  * 落ちた時点で running だったジョブを queued に戻す。

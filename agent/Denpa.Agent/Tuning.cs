@@ -15,7 +15,7 @@ namespace Denpa.Agent;
 /// </para>
 ///
 /// <para>
-/// 方式は 6 つある。どれも「開く → 選局 → 流し始める → 読む → 選局し直す」で、
+/// 方式は 7 つある。どれも「開く → 選局 → 流し始める → 読む → 選局し直す」で、
 /// 違うのは誰がデバイスを持っているか。
 /// </para>
 ///
@@ -26,6 +26,7 @@ namespace Denpa.Agent;
 /// <item><see cref="SianoTuner"/> … Siano の機材 (PX-S1UD などをカーネルに使わせていないとき)。エージェントが USB を直に持ち、機材を開いたまま選局のメッセージを送り直す (Siano.cs)</item>
 /// <item><see cref="Zd1jTuner"/> … Sony CECH-ZD1 J。エージェントが USB を直に持ち、ボードを開いたまま周波数まわりだけ書き換える (Zd1j.cs)</item>
 /// <item><see cref="Dt295NativeTuner"/> … PIXELA PIX-DT295。エージェントが USB を直に持ち、機材を初めての選局で開いたまま選局し直す (Dt295NativeTuner.cs)</item>
+/// <item><see cref="XboxOneTuner"/> … Microsoft Xbox One Digital TV Tuner (ケーブル (ISDB-C) だけ)。エージェントが USB を直に持ち、機材を初めての選局で開いたまま選局し直す (XboxOne.cs)</item>
 /// </list>
 /// </summary>
 public interface ITuneDevice : IDisposable
@@ -49,6 +50,40 @@ public interface ITuneDevice : IDisposable
     /// </para>
     /// </summary>
     bool Tuned { get; }
+
+    /// <summary>
+    /// **選局したまま、TS を止める。** TunerPool が、読み出しが止まりきったあとに呼ぶ (利用者がいなくなった・選局を終えた)。
+    /// 合っている印 (<see cref="Tuned"/>) は残し、同じチャンネルの次の選局は選局し直さずに <see cref="Resume"/> で流し直す。
+    /// 例外を送出しない (失敗は機材の側で記録に出す)。既定は何もしない。
+    /// IT930x の機材は、TS を流している受信機が無くなるとブリッジの入力を閉じる (<see cref="It930xDevice.Pause"/>)
+    /// </summary>
+    void Pause()
+    {
+    }
+
+    /// <summary>
+    /// <see cref="Pause"/> で止めた TS を流し直す。TunerPool が、選局し直さずに使い回すときに、読み出しを始める前に呼ぶ。
+    /// 流し直せなければ <see cref="IOException"/> (TunerPool は選局の失敗として扱い、次は選局し直す)。既定は何もしない
+    /// </summary>
+    void Resume()
+    {
+    }
+
+    /// <summary>
+    /// **選局し直さずに使い回すとき、前の利用者が読まなかった TS を捨てる。** TunerPool が、<see cref="Resume"/> の前に呼ぶ。
+    /// Pipe で受ける機材 (<see cref="TsBuffer"/>) は、読む側が止まってから溜まったぶん (最大 <see cref="TsBuffer.Depth"/>) をそのまま持っている。
+    /// 捨てずに次の利用者に読ませると、前の利用者のころの TS から流し始め、溢れていた間のぶんが抜けて連続性が飛ぶ。
+    /// 選局し直したときは呼ばない (新しい選局の TS しか無い)。既定は、読み出し側が Pipe のときに捨てる (<see cref="DeviceStream.DiscardBuffered"/>)
+    /// </summary>
+    void DiscardBuffered()
+    {
+        if (Output is DeviceStream stream) stream.DiscardBuffered(DiscardWait);
+    }
+
+    /// <summary>
+    /// <see cref="DiscardBuffered"/> が、前の利用者の読み出しが抜けるのを待つ上限。TunerPool が読み出しの止まるのを待つ上限 (2 秒) にそろえる
+    /// </summary>
+    private static TimeSpan DiscardWait => TimeSpan.FromSeconds(2);
 
     /// <summary>
     /// 最後の選局で受信の確認が通ると完了する。<see cref="Tune"/> の中で確認を済ませる機材は、戻った時点で完了している。
@@ -420,6 +455,39 @@ internal sealed unsafe class DeviceStream(SafeFileHandle handle, Func<string?>? 
         }
 
         /// <summary>
+        /// **いま溜まっているぶんを捨てる。待たない。** 前の読む側がまだ中にいれば、抜けるまで長くても <paramref name="most"/> 待ち、
+        /// 抜けなければ何もしない (同時に触ると PipeReader が例外を送出する)。
+        /// 前の読む側が待っていた読み出しが済んでいれば、その中身も捨てる。済んでいなければ、そのときバッファは空なので次の読む側に引き継ぐ
+        /// </summary>
+        /// <returns>捨てたバイト数。触れなかったときは null</returns>
+        public long? Discard(TimeSpan most)
+        {
+            if (!_gate.TryEnter(most)) return null;
+            try
+            {
+                long dropped = 0;
+                if (_waiting)
+                {
+                    if (!_pending.IsCompleted) return 0;
+                    _waiting = false;
+                    var pending = _pending.GetAwaiter().GetResult().Buffer;
+                    dropped += pending.Length;
+                    _reader.AdvanceTo(pending.End);
+                }
+                if (_reader.TryRead(out var result))
+                {
+                    dropped += result.Buffer.Length;
+                    _reader.AdvanceTo(result.Buffer.End);
+                }
+                return dropped;
+            }
+            finally
+            {
+                _gate.Exit();
+            }
+        }
+
+        /// <summary>
         /// 読むのをやめる。書く側はもう終わっている (AsicenStream などが先に閉じる) ので、待っている読み出しも戻っている。
         /// **読む側がまだ中にいれば触らない** (同時に触ると PipeReader が例外を送出する。バッファは GC が回収する)
         /// </summary>
@@ -534,6 +602,13 @@ internal sealed unsafe class DeviceStream(SafeFileHandle handle, Func<string?>? 
             if (failure != EIntr && failure != EOverflow) return dropped;
         }
     }
+
+    /// <summary>
+    /// **Pipe に詰めた TS のうち、まだ読まれていないぶんを捨てる** (<see cref="ITuneDevice.DiscardBuffered"/>)。
+    /// 前の読む側が抜けるまで長くても <paramref name="most"/> 待つ。fd から読む読み出し側 (DVB の dvr) では何もしない
+    /// </summary>
+    /// <returns>捨てたバイト数。前の読む側が抜けず触れなかったときは null</returns>
+    public long? DiscardBuffered(TimeSpan most) => _piped is { } piped ? piped.Discard(most) : 0;
 
     /// <summary>
     /// **その選局のぶんだけ数えはじめる** (読み始めるところで。<c>Lease.StartNative</c>)。持ち越すと、
@@ -917,9 +992,9 @@ public sealed unsafe class DvbTuner : ITuneDevice
         // 読む側 (denpa) には途中で中身が変わったようにしか見えない
         if (_streaming)
         {
-            Sys.Call(_demux, DmxStop, 0, "demux の停止");
-            // 選局し直しに失敗したら流していないままにする (Tuned と Signal が前のチャンネルのまま答えないように)
+            // 選局し直しに失敗したら流していないままにする (Tuned と Signal が前のチャンネルのまま答えないように)。止められなくても同じ
             _streaming = false;
+            Sys.Call(_demux, DmxStop, 0, "demux の停止");
             /*
              * **止めたうえで、dvr に残っている前のチャンネルのぶんを捨てる。** dvr のリングバッファは
              * DMX_START でも空にならず (カーネルが空にするのは開いたときと溢れを読んだときだけ)、
@@ -1065,10 +1140,19 @@ public sealed unsafe class DvbTuner : ITuneDevice
         var decision = tsmf.Wait(TsmfSelector.TimeoutMs);
         if (decision is TsmfDecision.Selected or TsmfDecision.Passthrough) return;
         StopCable();
-        Sys.Call(_demux, DmxStop, 0, "demux の停止");
-        _dvr.Discard();
         _streaming = false;
-        throw new IOException(It930xTuner.TsmfFailure(tsmf, decision, TsMissing));
+        var failure = It930xTuner.TsmfFailure(tsmf, decision, TsMissing);
+        try
+        {
+            Sys.Call(_demux, DmxStop, 0, "demux の停止");
+            _dvr.Discard();
+        }
+        catch (IOException e)
+        {
+            // 伝えるのは TSMF の判定の失敗のほう。止められなかったことは記録に残す
+            Log.Write($"[{_name}] {e.Message}");
+        }
+        throw new IOException(failure);
     }
 
     /// <summary>ISDB-C の TS を流す処理を止める。dvr の溢れと、読む側が詰まって捨てたパケットがあれば記録に残す</summary>

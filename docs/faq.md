@@ -15,7 +15,7 @@ PX-S1UD は Linux DVB では動きますが、DVB を使わずにエージェン
 
 ### Mac や Windows でも動きますか
 
-Apple Silicon の Mac と x64 の Windows で動きます。どちらも denpa 本体とエージェントが OS の上で直接動きます (コンテナは使わない)。
+Mac (Apple Silicon と Intel、macOS 14 以降) と x64 の Windows で動きます。Intel の Mac は実機で確かめていません。どちらも denpa 本体とエージェントが OS の上で直接動きます (コンテナは使わない)。
 使えるチューナーは IT930x の機材 (PX-MLT5 系・PX-Q3U4 など。エージェントが USB を直に持つ)・PX-S1UD・Sony CECH-ZD1 J・PIXELA PIX-DT295・Xbox One Digital TV Tuner (ケーブルだけ) です (DVB は Linux だけ)。
 [install-mac.md](install-mac.md)・[install-windows.md](install-windows.md)。
 
@@ -28,7 +28,7 @@ arm64 には VA-API のドライバを入れていないので、ふつうはソ
 ### GPU が無くても使えますか
 
 使えます。GPU が無ければソフトウェアでエンコードします。
-AV1 は時間がかかるので、設定の「録画」で H.264 も選べます。観るときにその場で変換する本数は、GPU が無ければ 2 本までです (同じ「録画」の「同時に変換する本数」で変えられます)。
+AV1 は時間がかかるので、設定の「録画」で H.264 も選べます。観るときにその場で変換する本数は、サーバが測った値から決めます (GPU が無くても 2 本は変換できます。同じ「録画」に本数が出ます)。
 [encode.md](encode.md)。
 
 ### Mirakurun・EPGStation・EDCB から乗り換えられますか
@@ -55,6 +55,7 @@ Mirakurun へ中継するブリッジを置きます。別の人が作ってい�
 ### 「エラー」のまま録った録画はどうなりますか
 
 録画は止めず、スクランブルされたまま録ります。エンコードの前に、エージェントがもう一度復号を試します。
+掛かったままなのが先頭の数秒だけなら、復号できなくてもそのままエンコードします。
 [tuners.md](tuners.md#b-cas-カードとスクランブルの復号)。
 
 ## 観る
@@ -93,13 +94,15 @@ Android TV と Fire TV は、専用のアプリ [denpa-tv](https://github.com/da
 
 設定の「受信」の「チャンネル」の表で、局名の後ろの「非表示」を押します。番組表・ライブ・検索・テレビのアプリに出なくなり、スキャンし直しても非表示のままです。
 同じ表の「再表示」で戻せます。録画と手で入れた予約は消えず、その局を名指ししたルールも録り続けます (名指ししていないルールは、その局では録らなくなります)。
+Gガイドの局は、番組表を取得するときに見分けて、はじめから非表示にしています。出したいときは「再表示」を押します。
 [data.md](data.md#局を隠す)。
 
 ### 録画はどこに置かれますか
 
 Linux ではコンテナの `/media` の下 (Compose ではボリューム) で、元の TS は `raw`、エンコードしたものは `encoded` に分けて置きます。
-Mac は `~/Movies/denpa/library`、Windows は `~/Videos/denpa/library` に出来上がった録画が並びます。
-別のディスクに移すときは、コンテナの中の場所は変えずにマウントを付け替えます。
+Mac は `~/Movies/denpa/library`、Windows は `~/Videos/denpa/library`、Android はアプリの置き場の `files/denpa/media/encoded` に出来上がった録画が並びます。
+Windows・Mac・Android は、設定の「録画」の「保存先」で外付けのディスク (Windows は NAS も、Android は SD カード) に変えられます。
+Docker・Helm で別のディスクに移すときは、コンテナの中の場所は変えずにマウントを付け替えます。
 [config.md](config.md)・[library.md](library.md#置き場を別のディスクに移す)。
 
 ### コピー禁止の番組は録れますか
@@ -122,7 +125,7 @@ Mac は `~/Movies/denpa/library`、Windows は `~/Videos/denpa/library` に出�
 
 ### バグを報告したい
 
-設定の「その他」→「ログ」の「Issue にする」から開きます。サーバとエージェントのログ・この端末の再生の記録・チューナーの状態・バージョン・環境 (サーバの CPU と GPU、端末) を、カードの番号・IP アドレス・ホスト名・トークンなどを伏せて
+設定の「その他」→「ログ」の「Issue にする」から開きます。サーバとエージェントのログ・この端末の再生の記録・チューナーの状態・バージョン・環境 (サーバの CPU と GPU、同時に動かす本数、スリープからの復帰、端末) を、カードの番号・IP アドレス・ホスト名・トークンなどを伏せて
 Issue のフォームに入れます。開く前に中身を確かめて直せます。「何が起きたか」「再現手順」は GitHub で書きます。[screens.md](screens.md#バグの報告)。
 
 ### 画面が 403 で開きません

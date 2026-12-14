@@ -56,6 +56,7 @@ import {
 } from "#lib/server/schema.js";
 import { seriesName } from "#lib/server/series-heads.js";
 import { settings } from "#lib/server/settings.js";
+import { storageNotice } from "#lib/server/storage-watch.js";
 import { sanitizeFileName } from "#lib/server/title.js";
 import { lastTuners } from "#lib/server/tuner.js";
 import { cmRedo, reencodeState } from "#lib/source.js";
@@ -384,6 +385,8 @@ export function load({ url, cookies }) {
     showDeleted,
     /** サイドバーの「状態」に出す空きと、あと何時間録れるかの目安 (`disk.capacity`)。読めなければ null */
     capacity: room === null ? null : capacityLabel(room.free, room.hours),
+    /** 保存先に繋がらないときの文 (設定の「保存先」と同じ。`storage-watch.storageNotice`)。繋がっていれば null */
+    storage: storageNotice(),
     /** まとめて表示 (`#lib/grouping.ts`)。サーバで描く画面を、端末が cookie に保存した設定に合わせる */
     grouped: storedGrouped(cookies.get(GROUPED_COOKIE)),
     /** 新しい順で表示 (`#lib/timeline.ts`)。こちらも cookie に合わせる */
@@ -403,8 +406,8 @@ export const actions = {
     const recording = recordingFromForm(await request.formData());
     if (recording === undefined)
       return fail(400, { message: "録画が見つかりません" });
-    if (!removeRecording(recording, "手動削除"))
-      return fail(409, { message: "録画中は消せません" });
+    const refused = removeRecording(recording, "手動削除");
+    if (refused !== null) return fail(409, { message: refused });
     return { success: true };
   },
 

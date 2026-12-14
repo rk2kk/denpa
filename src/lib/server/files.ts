@@ -31,14 +31,19 @@ import { affected, now, orm } from "./db";
 import { emit } from "./events";
 import { pruneEmptyDirs, removeIfExists } from "./fsx";
 import { encodedCandidates, encodedPaths, libraryCandidates } from "./library";
+import { measureDir } from "./measure-material";
 import { removeSidecars, SIDECAR_SUFFIXES } from "./metadata";
 import {
   clips,
   cmMaterials,
+  deletedRecordings,
   encodeJobs,
+  recordedLength,
+  recordedRecording,
   recordings,
   reservations,
 } from "./schema";
+import { chosenLibrary, reachable, unreachableReason } from "./storage";
 
 const SIDECAR_ORPHAN = new RegExp(
   `^(.+?)(?:${SIDECAR_SUFFIXES.map((suffix) => suffix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})$`,
@@ -65,8 +70,14 @@ export function deleteRecordingFiles(
   }
   // 取り込んだ TS はユーザーのファイルなので消さない (`source.ownsTs`)。行の `ts_path` だけ外す
   if (ownsTs(recording)) removeIfExists(recording.ts_path);
-  // 失敗した録画を消したときに理由を上書きすると、なぜ失敗したのかが分からなくなる。
-  // 元の理由があるならそちらを残す
+  markDeleted(recording.id, reason);
+}
+
+/**
+ * 録画の行を削除済みにし、字幕のインデックスと切り抜きからの行き先を外す (`deleteRecordingFiles`・`retireMissing`)。
+ * 理由は `deleted_reason` に書き、`error` (録画そのものの失敗) には触らない。失敗した録画は、消したあとも「録れた」録画に入らない
+ */
+function markDeleted(id: number, reason: string): void {
   orm()
     .update(recordings)
     .set({
@@ -75,32 +86,75 @@ export function deleteRecordingFiles(
       hevc_path: null,
       alt_path: null,
       ts_path: null,
-      error: sql`COALESCE(NULLIF(${recordings.error}, ''), ${reason})`,
+      deleted_reason: reason,
       updated_at: now(),
     })
-    .where(eq(recordings.id, recording.id))
+    .where(eq(recordings.id, id))
     .run();
   // 字幕のインデックスも消す (消した録画は検索に出さない。`caption-index.ts`)
-  dropCaptionIndex(recording.id);
+  dropCaptionIndex(id);
   // 切り抜きは残す (撮ったときの番組名を持っている)。録画への行き先だけ外す
   orm()
     .update(clips)
     .set({ recording_id: null })
-    .where(eq(clips.recording_id, recording.id))
+    .where(eq(clips.recording_id, id))
     .run();
 }
 
 /**
- * 人が消す (画面の削除と `DELETE /api/recordings/<id>`)。**録画中は消さない** (使っているチューナーと
- * 書きかけのファイルが残る)。消したら `recordings` を通知し、開いているほかの画面の一覧も取り直させる
+ * **ファイルを消さずに、見つからない録画の行だけを直す。** 選んだ保存先 (`library.json`) があるときの照合と、
+ * 移さずに保存先を切り替えたあとの行の書き換え (`storage-move.rewriteDetached`) で使う。
  *
- * @returns 録画中で消さなかったら false
+ * - 元の TS を残している録画は、エンコードしたものの列を空にして残す。元の TS で観られるまま一覧に残る
+ * - ほかの録画は削除済みにする (理由は `MISSING`)。元の TS は残していないので消すものは無い
+ *
+ * `deleteRecordingFiles` を呼ばないのは、同じ場所に付いた別のディスク (HDD を丸ごと写した古い写しなど) のファイルと、
+ * `RAW_DIR` に残した元の TS を消さないため
+ *
+ * @returns 削除済みにしたら true、元の TS で残したら false
  */
-export function removeRecording(recording: Recording, reason: string): boolean {
-  if (recording.finished_at === null) return false;
+export function retireMissing(recording: Recording): boolean {
+  // 取り込んだ TS も、ファイルがあれば元の TS で観られる。`ts_path` があってもファイルが無ければ削除済みにする
+  const kept = recording.ts_path !== null && existsSync(recording.ts_path);
+  if (kept) {
+    // 切り抜きの行き先と字幕のインデックスはそのまま。字幕のインデックスは `library_path` が変わったのを見て作り直す (`caption-index.ts`)
+    orm()
+      .update(recordings)
+      .set({
+        library_path: null,
+        hevc_path: null,
+        alt_path: null,
+        updated_at: now(),
+      })
+      .where(eq(recordings.id, recording.id))
+      .run();
+    return false;
+  }
+  // `restoreFound` が戻すときにこの理由を外す
+  markDeleted(recording.id, MISSING);
+  return true;
+}
+
+/**
+ * 人が消す (画面の削除と `DELETE /api/recordings/<id>`)。**録画中は消さない** (使っているチューナーと
+ * 書きかけのファイルが残る)。消したら `recordings` を通知し、開いているほかの画面の一覧も取り直させる。
+ *
+ * **保存先に繋がらない間は、保存先にファイルがある録画を消さない** (`storage.reachable`)。消すと同じ場所に付いた別のディスクの
+ * ファイルを消すおそれがあり、行だけを削除済みにすると、繋がったあとの照合 (`restoreFound`) が戻してしまうため。
+ * 保存先にファイルが無い録画 (元の TS だけ・失敗した録画) は消せる
+ *
+ * @returns 消したら null、消さなかったら理由
+ */
+export function removeRecording(
+  recording: Recording,
+  reason: string,
+): string | null {
+  if (recording.finished_at === null) return "録画中は消せません";
+  if (encodedPaths(recording).length > 0 && !reachable())
+    return unreachableReason("削除できません");
   deleteRecordingFiles(recording, reason);
   emit("recordings");
-  return true;
+  return null;
 }
 
 /**
@@ -142,16 +196,43 @@ export function usedByOther(path: string, recordingId: number): boolean {
  * NAS に置いて、NAS の資格情報を持たないユーザー (Windows の SYSTEM) で動かしたときに起きていた。
  * 録画が 1 本だけなら、外から消したものとして削除済みにする (2 本以上を外から全部消したのは、外れたマウントと見分けられない)。
  * 削除済みにした録画のファイルが置き場に戻っていれば、行を戻す (`restoreFound`)
+ *
+ * **保存先を選んでいる (`library.json` がある) ときは、さらに 2 つを守る。**
+ *
+ * - 保存先に繋がらない回 (`storage.reachable` が偽) は、何もしない。行を戻すのも付属ファイルと空のフォルダを片付けるのも飛ばす。
+ *   別のディスクが同じ場所に付いていると、そのディスクのファイルを消してしまうため (`skipped`)
+ * - 見つからない録画を `deleteRecordingFiles` に回さず、行だけを直す (`retireMissing`)。HDD を丸ごと写した古い写しが同じ場所に付いて
+ *   繋がっていると判定されても、`RAW_DIR` に残した元の TS を消さないため。元の TS を残した録画は列を空にして残す (`emptied`)
  */
 export function reconcile(): {
   checked: number;
   removed: number;
+  emptied: number;
   restored: number;
   unreachable: boolean;
+  skipped: boolean;
   swept: number;
   strays: number;
   pruned: number;
 } {
+  const library = chosenLibrary();
+  // 選んでいない denpa でも、最後の 1 周の間 (`storage.isSwitching`) は偽になる
+  if (!reachable()) {
+    console.warn(
+      `[files] 保存先 (${config.encodedDir}) に繋がらないため、照合しません`,
+    );
+    return {
+      checked: 0,
+      removed: 0,
+      emptied: 0,
+      restored: 0,
+      unreachable: true,
+      skipped: true,
+      swept: 0,
+      strays: 0,
+      pruned: 0,
+    };
+  }
   const restored = restoreFound();
   const placed = orm()
     .select()
@@ -173,6 +254,7 @@ export function reconcile(): {
     );
 
   let removed = 0;
+  let emptied = 0;
   /** 行を書き換えたか。開いている画面に知らせる (定期チェックでも、押したときでも) */
   let changed = restored > 0;
   for (const recording of unreachable ? [] : placed) {
@@ -219,9 +301,16 @@ export function reconcile(): {
       changed = true;
       continue;
     }
-    deleteRecordingFiles(recording, MISSING);
-    removed++;
     changed = true;
+    if (library !== null && !retireMissing(recording)) {
+      emptied++;
+      console.log(
+        `[files] 保存先から消えていたので、元の TS だけを残しました: ${recording.name}`,
+      );
+      continue;
+    }
+    if (library === null) deleteRecordingFiles(recording, MISSING);
+    removed++;
     console.log(
       `[files] 保存先から消えていたので削除済みにしました: ${recording.name}`,
     );
@@ -230,7 +319,15 @@ export function reconcile(): {
   if (changed) emit("recordings");
 
   const left = sweepLeftovers();
-  return { checked: placed.length, removed, restored, unreachable, ...left };
+  return {
+    checked: placed.length,
+    removed,
+    emptied,
+    restored,
+    unreachable,
+    skipped: false,
+    ...left,
+  };
 }
 
 /** 照合が削除済みにした録画に付ける理由 (戻したら外す) */
@@ -281,7 +378,7 @@ function restoreFound(): number {
         hevc_path: secondary("hevc"),
         alt_path: secondary("h264"),
         deleted_at: null,
-        error: sql`NULLIF(${recordings.error}, ${MISSING})`,
+        deleted_reason: null,
         updated_at: now(),
       })
       .where(eq(recordings.id, row.id))
@@ -379,7 +476,8 @@ function sweepLeftovers(): { swept: number; strays: number; pruned: number } {
   let swept = 0;
   let strays = 0;
   for (const root of [config.rawDir, config.encodedDir]) {
-    const { files } = walk(root);
+    // エンコーダを測る素材 (`RAW_DIR/.measure`) は録画ではない。DB に無い動画に数えず、切り出している途中のものも消さない
+    const { files } = walk(root, measureDir());
     const videos = new Set(files.filter((path) => VIDEO.test(path)));
     for (const path of videos) {
       // 動画は消さない。手で置いたものかもしれないので、数えるだけ。
@@ -457,9 +555,10 @@ function orphan(
   );
 }
 
-/** 置き場の下を全部集める (ファイルとフォルダを分けて)。置き場がまだ無ければ空 */
+/** 置き場の下を全部集める (ファイルとフォルダを分けて)。置き場がまだ無ければ空。`skip` のフォルダは読まない */
 function walk(
   dir: string,
+  skip: string | null = null,
   out = { files: [] as string[], dirs: [] as string[] },
 ): { files: string[]; dirs: string[] } {
   let entries: Dirent[];
@@ -471,18 +570,25 @@ function walk(
   for (const entry of entries) {
     const path = join(dir, entry.name);
     if (entry.isDirectory()) {
+      if (path === skip) continue;
       out.dirs.push(path);
-      walk(path, out);
+      walk(path, skip, out);
     } else out.files.push(path);
   }
   return out;
 }
 
 /**
+ * 消した録画の控え (`deleted_recordings`) を残す間。放送か観終えた時刻のどちらか新しいほうから数える。
+ * ルールの「録ってある回」(30 日) と、1 月 1〜7 日に出す「denpa の 1 年」(前の年の 1 月 1 日まで遡る) の両方に足りる長さ
+ */
+const TOMBSTONE_RETENTION = 400 * 24 * 60 * 60 * 1000;
+
+/**
  * 古い履歴を捨てる。
  *
  * 残すのは「録れたか」を後から確かめるためだけなので、期限を切って消す。
- * 対象は**終わった予約**と**消した録画の行**だけ。ファイルが残っているものには
+ * 対象は**終わった予約**と**消した録画の行**と、消した録画の控えだけ。ファイルが残っているものには
  * 触らない (消すかどうかは人が決める)。
  */
 export function pruneHistory(): {
@@ -521,17 +627,56 @@ export function pruneHistory(): {
       ),
   );
 
-  // 実体はもう無い (deleted_at が立つときに消してある)
-  const droppedRecordings = affected(
-    orm()
-      .delete(recordings)
-      .where(
-        and(
-          isNotNull(recordings.deleted_at),
-          lt(recordings.deleted_at, cutoff),
-        ),
-      ),
+  /*
+   * 実体はもう無い (deleted_at が立つときに消してある)。**録れた録画は、行を消す前に控え (`deleted_recordings`) に写す。**
+   * ルールの「録ってある回」と「denpa の 1 年」の数は 14 日より長く要るため。失敗した録画は写さない。
+   * 写すのと消すのは 1 つのトランザクションでする。途中で落ちても、控えと行の両方にある録画も、どちらにも無い録画も作らない
+   */
+  const expired = and(
+    isNotNull(recordings.deleted_at),
+    lt(recordings.deleted_at, cutoff),
   );
+  const droppedRecordings = orm().transaction((tx) => {
+    tx.insert(deletedRecordings)
+      .select(
+        tx
+          .select({
+            id: recordings.id,
+            service_name: recordings.service_name,
+            name: recordings.name,
+            series: recordings.series,
+            description: recordings.description,
+            extended: recordings.extended,
+            series_episode: recordings.series_episode,
+            start_at: recordings.start_at,
+            length_ms: recordedLength().as("length_ms"),
+            watched_at: recordings.watched_at,
+          })
+          .from(recordings)
+          .where(
+            and(
+              expired,
+              recordedRecording(),
+              // 録画中の行は消さない (`removeRecording` が断り、照合と保存先の切り替えは保存先に置いた録り終えた行だけを見る) ので、
+              // ここで外れる行は無い。「denpa の 1 年」と同じく、録り終えた録画だけを数える印として書いておく
+              isNotNull(recordings.finished_at),
+            ),
+          ),
+      )
+      .run();
+    return affected(tx.delete(recordings).where(expired));
+  });
+
+  // 控えは、放送か観終えた時刻のどちらか新しいほうから期限を切る
+  orm()
+    .delete(deletedRecordings)
+    .where(
+      lt(
+        sql`max(${deletedRecordings.start_at}, coalesce(${deletedRecordings.watched_at}, 0))`,
+        now() - TOMBSTONE_RETENTION,
+      ),
+    )
+    .run();
 
   // 録画の行を消したら、ぶら下がっていたエンコードの記録も要らない
   orm()

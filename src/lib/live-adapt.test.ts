@@ -17,7 +17,6 @@ import {
   replacesWarning,
   RESTARTING_MOST,
   retryAfterMs,
-  rungFields,
   servedStep,
   stepFields,
   Throughput,
@@ -39,10 +38,23 @@ const tuned = (over: Partial<Tuned>): Tuned => ({
   ...over,
 });
 
-/** **段を変えてリクエストし直すときの指示** (`stepFields`・`rungFields`) */
+/** **段を変えてリクエストし直すときの指示** (`stepFields`。選局と追っかけで同じ) */
 describe("段の指示の組み立て", () => {
-  test("段 0 は何も足さない (形式はメニューの選択どおり。家の中なら MPEG-2 のまま)", () => {
-    expect(stepFields(0, ["av1", "h264"])).toEqual({});
+  test("段 0 は再生できるコーデックだけを足す (形式はメニューの選択どおり。家の中なら MPEG-2 のまま)", () => {
+    expect(stepFields(0, ["av1", "h264"])).toEqual({
+      playable: ["av1", "h264"],
+    });
+  });
+
+  test("段 0 には、段を下げて映らなかったものも外さない並び (`all`) を足す", () => {
+    expect(stepFields(0, ["h264"], ["av1", "h264"])).toEqual({
+      playable: ["av1", "h264"],
+    });
+    expect(stepFields(1, ["h264"], ["av1", "h264"])).toEqual({
+      rung: 1,
+      playable: ["h264"],
+      raw: false,
+    });
   });
 
   test("段 1〜3 は段と再生できるコーデックを足し、放送のままを外す (家の中の MPEG-2 から変換へ移る)", () => {
@@ -53,21 +65,12 @@ describe("段の指示の組み立て", () => {
     });
   });
 
-  test("音声だけは codec: audio と、音声を 96k にする段 3", () => {
+  test("音声だけは codec: audio と、音声を 96k にする段 3 (追っかけも同じ)", () => {
     expect(stepFields("audio", ["h264"])).toEqual({
       codec: "audio",
       rung: 3,
       raw: false,
     });
-  });
-
-  test("追っかけの指示には codec を足さない", () => {
-    expect(rungFields(1, ["h264"])).toEqual({
-      rung: 1,
-      playable: ["h264"],
-      raw: false,
-    });
-    expect(rungFields(0, ["h264"])).toEqual({});
   });
 });
 

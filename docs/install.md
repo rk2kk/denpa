@@ -8,15 +8,16 @@ Mac と Windows の入れ方の中身は [install-mac.md](install-mac.md) と [i
 チューナー・カードリーダー・OS の一覧と機材ごとのページは [tuners.md](tuners.md#要るもの) に。
 
 - イメージは amd64 と arm64 を同じタグにまとめてあり、自分のアーキテクチャのものを取得します
-- **Intel・AMD の GPU**: `/dev/dri` が見えれば起動時に見つけて GPU でエンコードします。compose.prod.yml では渡す行をコメントにしてあるので、
+- **Intel・AMD の GPU**: `/dev/dri` が見えれば、起動時に見つけて VA-API のエンコーダを候補にします。compose.prod.yml では渡す行をコメントにしてあるので、
   `compose.override.yml` で渡します (Helm は既定で渡す)。Intel・AMD の GPU を使えるのは amd64 だけです
   ([encode.md](encode.md#gpu-でエンコードする-va-api))
 - **NVIDIA の GPU**: ホストにドライバ (530 以降) と NVIDIA Container Toolkit を入れ、GPU を予約して渡せば、H.264・H.265 と AV1 (RTX 40 以降) を
-  NVENC でエンコードします (amd64。[encode.md](encode.md#nvidia-でエンコードする))
+  NVENC でエンコードできます (amd64。[encode.md](encode.md#nvidia-でエンコードする))
 - **Rockchip (RK3588 / RK3588S)**: BSP カーネルの上で `/dev/mpp_service` と `/dev/dma_heap` を渡せば、H.264 と H.265 を
-  ハードウェアでエンコードします (arm64。[encode.md](encode.md#rockchip-rk3588-でエンコードする))
+  ハードウェアでエンコードできます (arm64。[encode.md](encode.md#rockchip-rk3588-でエンコードする))
 - **Raspberry Pi 4 などの SBC**: エンコーダのデバイス (`/dev/video11` など) を渡せば、V4L2 M2M で H.264 (エンコーダが持てば H.265 も) を
-  ハードウェアでエンコードします。実機では確かめていません ([encode.md](encode.md#v4l2-m2m-でエンコードする))
+  ハードウェアでエンコードできます。実機では確かめていません ([encode.md](encode.md#v4l2-m2m-でエンコードする))
+- 録画とライブで GPU とソフトウェアのどちらを使うかは、コーデックごとに測った結果で選びます。設定で手で選べば、その指定を使います ([encode.md](encode.md#エンコーダの選び方))
 
 ## 1 行で入れる
 
@@ -24,7 +25,7 @@ Mac と Windows の入れ方の中身は [install-mac.md](install-mac.md) と [i
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/danything/denpa/main/install.sh | bash        # Linux
-curl -fsSL https://raw.githubusercontent.com/danything/denpa/main/install.sh | sudo bash   # Mac (Apple Silicon)
+curl -fsSL https://raw.githubusercontent.com/danything/denpa/main/install.sh | sudo bash   # Mac
 ```
 
 ```powershell
@@ -32,7 +33,7 @@ irm https://raw.githubusercontent.com/danything/denpa/main/install.ps1 | iex   #
 ```
 
 - **Linux** (amd64 / arm64): 全部 Docker Compose。`~/denpa` に compose.prod.yml を `compose.yml` として置いて起動します
-- **Mac** (Apple Silicon): denpa 本体もエージェントも Mac の上で直接 (root の LaunchDaemon)。Docker は要りません。sudo で流します ([install-mac.md](install-mac.md))
+- **Mac** (Apple Silicon・Intel、macOS 14 以降。Intel は実機で確かめていない): denpa 本体もエージェントも Mac の上で直接 (root の LaunchDaemon)。Docker は要りません。sudo で流します ([install-mac.md](install-mac.md))
 - **Windows** (x64): denpa 本体もエージェントも Windows の上で直接 (タスク スケジューラのタスク。エージェントは SYSTEM、本体は流したユーザーで、そのパスワードを聞く)。WSL・Docker Desktop は要りません。管理者の PowerShell で流します。
   チューナーは IT930x の機材 (PX-MLT5 系・PX-Q3U4 など) と PX-S1UD と Sony CECH-ZD1 J と PIXELA PIX-DT295 と Xbox One Digital TV Tuner (ケーブルだけ) と PX-W3U3 などの ASICEN 系 (試験的)。ドライバは `install.ps1 -WinUsb` で WinUSB に替える ([install-windows.md](install-windows.md#チューナーのドライバを-winusb-に替える))
 - **Docker は入れません** (Linux)。無ければ入れ方 (<https://get.docker.com>) を示して止まります
@@ -67,6 +68,19 @@ docker compose up -d
 
 `.env` の `AGENT_PAIR_TOKEN` が無いと compose は止まります (install.sh は無いときだけ作ります)。
 
+#### IT930x の受信で CPU の復帰遅延を抑える
+
+IT930x の機材で [CPU の復帰遅延](tuner-it930x.md#cpu-の復帰遅延)を抑えるには、ホストに `/dev/cpu_dma_latency` があるときに、
+`compose.yml` の `# devices: ["/dev/cpu_dma_latency:...` の行のコメントを外してから起動します。
+install.sh で入れたときは install.sh がコメントを外すので、何もしなくて構いません。手で置くときは、`compose.yml` を取り直すたびに外し直します。
+
+```sh
+[ -c /dev/cpu_dma_latency ] && sed -i 's|^\( *\)# \(devices: \["/dev/cpu_dma_latency\)|\1\2|' compose.yml
+```
+
+ホストにこのデバイスが無いのにコメントを外すと、`tuner-agent` のコンテナは起動できません。
+デバイスを渡さなくても、エージェントは上限を要求せずに受信します。
+
 ### 1 つのコンテナで (`denpa-aio`)
 
 本体とエージェントを 1 つにまとめたイメージです。チューナーを挿した機械で全部動かすとき
@@ -86,6 +100,7 @@ docker run -d --name denpa --hostname "$(hostname)" --restart unless-stopped --s
 - 本体とエージェントが組むときの合言葉 ([agent.md](agent.md)) は、入口が `/config/tls/pair-token` に無いときだけ作って両方に渡します
 - `--hostname` は、設定の「受信」の「エージェント」に出す名前の元です。無いとコンテナの ID になり、コンテナを作り直すたびに変わります
 - `--privileged` は要りません。USB (189) と DVB (212) のデバイスを開く許可だけ渡します。デバイスはディレクトリごと見せるので、挿し直しても再起動は要りません
+- IT930x の機材で [CPU の復帰遅延](tuner-it930x.md#cpu-の復帰遅延)を抑えるには、ホストに `/dev/cpu_dma_latency` があるときに `--device /dev/cpu_dma_latency:/dev/cpu_dma_latency:rw` を足します
 - 止めるときは録画の終わりを待つので、`--stop-timeout` を長くしておきます (compose の `stop_grace_period` と同じ)。
   どちらかのプロセスが落ちたらコンテナごと終わり、起動し直すのは `--restart` の役目です
 
@@ -153,7 +168,7 @@ curl -fsSL https://raw.githubusercontent.com/danything/denpa/main/talos/install.
 ### 配布物を確かめる
 
 リリースのイメージ (`denpa`・`denpa-agent`・`denpa-aio`) と、Mac・Windows 用のエージェントと denpa 本体と、Android のアプリ
-(リリースに添えた `denpa-agent-…-darwin-arm64.tar.gz`・`denpa-agent-…-windows-x64.zip`・`denpa-…-darwin-arm64.tar.gz`・`denpa-…-windows-x64.zip`・`denpa-…-android-arm64.apk`) には、
+(リリースに添えた `denpa-agent-…-darwin-arm64.tar.gz`・`denpa-agent-…-darwin-x64.tar.gz`・`denpa-agent-…-windows-x64.zip`・`denpa-…-darwin-arm64.tar.gz`・`denpa-…-darwin-x64.tar.gz`・`denpa-…-windows-x64.zip`・`denpa-…-android-arm64.apk`) には、
 **出所の証明 (attestation)** を付けています (2.13.0 から。あとから足した配布物は、足したときから)。このリポジトリのリリースの
 workflow が作ったものかを、[GitHub CLI](https://cli.github.com/) で確かめられます。
 

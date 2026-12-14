@@ -21,13 +21,15 @@ import { max } from "drizzle-orm";
 import { isSatellite } from "../types";
 import type { Place } from "./agent-order";
 import { config } from "./config";
+import { DataServiceWatch } from "./data-services";
 import { orm } from "./db";
 import {
   currentServices,
+  markGGuide,
   readChannels,
   savePrograms,
   settle,
-  syncServices,
+  syncServicesOnly,
   widenServices,
 } from "./epg";
 import { emit } from "./events";
@@ -35,8 +37,9 @@ import { alertGround, forgetGround, GroundWatch } from "./ground-watch";
 import { LineupWatch } from "./lineup-follow";
 import { checkedAt, recordFailed } from "./reception";
 import { resolveConflicts } from "./scheduler";
-import { programs, services } from "./schema";
+import { DIGITAL_DATA, importedService, programs, services } from "./schema";
 import { chunks } from "./stream";
+import { testTiming } from "./test-timing";
 import { hasUnnamed, nameUnnamed } from "./tlv-names";
 import {
   type AgentChannel,
@@ -50,6 +53,18 @@ import {
   TunerBusyError,
   TunerUnusableError,
 } from "./tuner";
+
+const MIN = 60_000;
+/** 同じチャンネルを取得し直すまでの間 (ms)。番組表は当日ぶんが直前まで書き換わる */
+export const EPG_CHANNEL_INTERVAL = 6 * 60 * MIN;
+/** 取得した直後は、どれだけ薄く見えても取得し直さない下限 (ms)。EIT が来ない局を毎周回選ばないため。使えなかった回は数えない (`collectChannel`) */
+export const EPG_CHANNEL_RETRY = 2 * 60 * MIN;
+/** 番組表がここまで埋まっていない局は周期を待たずに取得し直す (ms)。スキャンの直後や初回起動では全部が空なので、ここで先に埋まる */
+const EPG_MIN_COVERAGE = 3 * 24 * 60 * MIN;
+/** 1 チャンネルを開いておく上限 (ms)。普段は EIT が揃った時点で閉じる。5 分では先の日ぶんのセクションが一度も回ってこないことがある */
+const EPG_CHANNEL_TIMEOUT = testTiming("EPG_CHANNEL_TIMEOUT", 10 * MIN);
+/** 衛星の全局ぶんを 1 中継で読むとき (BS の初回と CS)、新しい局が出てこなくなってから閉じるまで (ms)。局ごとに流れてくる順がばらばらなため */
+const EPG_SWEEP_SETTLE = testTiming("EPG_SWEEP_SETTLE", MIN);
 
 /**
  * 取得した時刻 (`type:channel` ごと)。番組が 0 件だった回も「行った」と覚えるため。
@@ -199,7 +214,7 @@ interface Work {
  * - **放送を終えた枠と、受信できない局。** BS103 や、実機に残っている CS 24 局
  *
  * 番組表に出てこない局を外した結果、1 局も残らないチャンネルは 0 (まっさら) のままにする。
- * 入れたばかりのときはこれで正しく、あとは `epgChannelRetry` が空回りを止める。
+ * 入れたばかりのときはこれで正しく、あとは `EPG_CHANNEL_RETRY` が空回りを止める。
  */
 export function reachOf(
   reach: Map<number, number>,
@@ -216,7 +231,7 @@ export function reachOf(
  * **薄いほうから先に**行く。スキャンの直後や初回起動では全部が空なので、
  * ここが効いて画面に番組が出るまでが早くなる。
  *
- * ただし**行った直後は行き直さない** (`epgChannelRetry`)。開いても EIT が
+ * ただし**行った直後は行き直さない** (`EPG_CHANNEL_RETRY`)。開いても EIT が
  * 来ない局は永久に薄いままなので、これが無いと周回のたびに選ばれ続ける。
  */
 export function pickChannels(
@@ -232,11 +247,11 @@ export function pickChannels(
   }));
 
   return work
-    .filter((item) => at - item.last >= config.epgChannelRetry)
+    .filter((item) => at - item.last >= EPG_CHANNEL_RETRY)
     .filter(
       (item) =>
-        item.reach - at < config.epgMinCoverage ||
-        at - item.last >= config.epgChannelInterval,
+        item.reach - at < EPG_MIN_COVERAGE ||
+        at - item.last >= EPG_CHANNEL_INTERVAL,
     )
     .sort((a, b) => a.reach - b.reach || a.last - b.last)
     .map((item) => item.channel);
@@ -283,7 +298,7 @@ async function collectChannel(
     ? new MmtEpgReader(Date.now)
     : new EpgReader(Date.now, {
         other: whole !== null,
-        settle: config.epgSweepSettle,
+        settle: EPG_SWEEP_SETTLE,
         expect: whole ?? [],
       });
   const controller = new AbortController();
@@ -292,7 +307,7 @@ async function collectChannel(
   const timer = setTimeout(() => {
     timedOut = true;
     controller.abort();
-  }, config.epgChannelTimeout);
+  }, EPG_CHANNEL_TIMEOUT);
   timer.unref?.();
 
   const label =
@@ -301,7 +316,7 @@ async function collectChannel(
   update({ active: [...state.active, label] });
   /**
    * 開けたか。**使えなかった回は「行った」ことにしない。** 録画に譲って
-   * 開けなかっただけの局まで `epgChannelRetry` で休ませると、番組表が古くなる
+   * 開けなかっただけの局まで `EPG_CHANNEL_RETRY` で休ませると、番組表が古くなる
    */
   let opened = false;
   /** TS が 1 バイトでも来たか。受信できたかの印 (`reception.ts`) */
@@ -335,6 +350,8 @@ async function collectChannel(
     streamId: number;
     services: readonly { serviceId: number; name: string }[];
   } | null = null;
+  /** データ放送の局の PMT (Gガイドの局かを決める)。TS でデータ放送の局があるチャンネルを開けたときだけ */
+  let pmts: DataServiceWatch | null = null;
   /*
    * **読みながら少しずつ保存する。** 揃うまで待ってからまとめて書くと、全局読みの
    * 数分のあいだ画面に何も出ない。今日・明日の番組は先に流れてくるので、開いて
@@ -385,6 +402,23 @@ async function collectChannel(
     let sdt: ServiceReader | null = tlv ? null : new ServiceReader();
     let sdtBytes = 0;
     /*
+     * **データ放送の局の PMT も読み、Gガイドの局かを決める** (`data-services.ts`・`epg.markGGuide`)。PMT は 1 秒足らずで
+     * 全部来るので、読めたら読むのをやめる。来ないまま `SDT_LIMIT` を過ぎてもやめ、読めた局だけ決める。上限は SDT と同じにしている (どちらも数秒で来る表で、来ないときに読み続ける量の目安が同じため)
+     */
+    const dataServices = tlv
+      ? []
+      : channel.services
+          .filter(
+            (service) =>
+              service.serviceType === DIGITAL_DATA && importedService(service),
+          )
+          .map((service) => service.serviceId);
+    if (dataServices.length > 0)
+      pmts = new DataServiceWatch(channel.transportStreamId, dataServices);
+    /** 読んでいる間の `pmts`。読むのをやめたら null */
+    let pmtReading: DataServiceWatch | null = pmts;
+    let pmtBytes = 0;
+    /*
      * **スキャンで局名を受信できなかった TLV の局は、MH-SDT[actual] も読む** (`tlv-names.ts`)。何秒おきに来るか分からないので、
      * 来るまで読み続ける (表を 2 度パースするのは、仮の名前の局があるチャンネルだけ)
      */
@@ -394,6 +428,11 @@ async function collectChannel(
       received ||= chunk.length > 0;
       lineup?.feed(chunk);
       ground?.feed(chunk);
+      if (pmtReading !== null) {
+        pmtReading.feed(chunk);
+        pmtBytes += chunk.length;
+        if (pmtReading.done || pmtBytes > SDT_LIMIT) pmtReading = null;
+      }
       if (names !== null) {
         names.feed(chunk);
         const table = names.transport;
@@ -484,6 +523,17 @@ async function collectChannel(
         );
     } catch (error) {
       console.warn(`[epg] ${label} の局名を書けませんでした: ${error}`);
+    }
+  }
+
+  // 読めた PMT から、データ放送の局が Gガイドの局かを書く (`epg.markGGuide`)。PMT が来なかった局は決めない
+  if (pmts !== null) {
+    try {
+      markGGuide(label, channel.networkId, channel.type, pmts.found());
+    } catch (error) {
+      console.warn(
+        `[epg] ${label} のデータ放送の局が Gガイドの局かを書けませんでした: ${error}`,
+      );
     }
   }
 
@@ -977,7 +1027,7 @@ async function run(): Promise<number> {
   const read = await readChannels().catch(() => []);
   if (read.length === 0) return 0;
   // 局の一覧はここでも取り込んでおく。スキャンの直後に呼ばれることがある
-  syncServices(read);
+  syncServicesOnly(read);
   const { channels: all, placesOf, homeOf } = byTransportStream(read);
   if (all.length === 0) return 0;
   forgetGround(all);
@@ -1022,7 +1072,7 @@ async function run(): Promise<number> {
 
   // 行ったばかりなら休ませる (局が来なかったネットワークで毎周回 6 分ずつ塞がない)
   const first = firstSweeps(channels, reach, lastOf).filter(
-    (channel) => at - lastOf(channel) >= config.epgChannelRetry,
+    (channel) => at - lastOf(channel) >= EPG_CHANNEL_RETRY,
   );
   const checked = new Map(read.map((r) => [r.agent, checkedAt(r.agent)]));
   const checkedOf = (channel: AgentChannel) =>

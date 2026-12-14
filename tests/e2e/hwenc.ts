@@ -13,7 +13,7 @@ import { setRecording, test } from "./helpers";
 /**
  * GPU でエンコードするスペックの部品 (`26-hwenc`・`26-hwenc-vendors`・`26-hwenc-hevc`。server/hwenc.ts)。
  *
- * **GPU は偽物** — `stack.hwDir` に `renderD128` のような名前でファイルを置くと
+ * **GPU は偽物。** `stack.hwDir` に `renderD128` のような名前でファイルを置くと
  * denpa にはデバイスとして見え、偽 ffmpeg は渡されたデバイスが在るのを見て VA-API の
  * 試しのエンコードを通す。消せば、エンコードしようとした GPU の方式が本物と同じく初期化で落ちる
  * (次の方式・ソフトウェアへ倒れるのを試せる)。
@@ -45,24 +45,24 @@ export async function plugGpu(
 }
 
 /**
- * ファイルの終わりに GPU を抜いて確かめ直す。**同じワーカーで次に流れるスペックが「GPU が無い」から始められるように**
- * (ワーカーはファイルをまたいで使い回す)
+ * ファイルの終わりに GPU を抜いて確かめ直し、エンコーダを録画もライブも自動に戻す。
+ * **同じワーカーで次に流れるスペックが「GPU が無い」から始められるように** (ワーカーはファイルをまたいで使い回す)
  */
 export function forgetGpusAfterAll(): void {
   test.afterAll(async ({ stack, request }) => {
     clearGpus(stack.hwDir);
-    await setRecording(request);
+    await setRecording(request, { hwChoice: {}, liveHwChoice: {} });
     await request.post("/settings/recording?/probeHw", { form: {} });
   });
 }
 
 /**
  * エンコードするときに偽 ffmpeg へ渡された引数、1 回ぶんずつ。**書き途中の名前 (`.encoding`) へ
- * 出しているものだけ** — サムネイルなど、同じ経路を通る他の呼び出しは省く。
+ * 出しているものだけ。** サムネイルなど、同じ経路を通る他の呼び出しは省く。
  *
  * **この録画のぶんだけ。** 入力は元の TS (`…-<録画の番号>.m2ts`)。
  * 同じワーカーの前のテストが残した予約が録れてエンコードされると、そのぶんまで混ざっていた (CI)。
- * 名前の尻で合わせる — エンコードしたものにチャプターを書き足すとき (`-c copy`) の `<元のTS>.chapters.txt` に当たらないように
+ * 名前の末尾で合わせる。エンコードしたものにチャプターを書き足すとき (`-c copy`) の `<元のTS>.chapters.txt` に当たらないように
  */
 export function encodeRuns(
   file: string,

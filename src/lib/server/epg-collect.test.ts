@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { concatBytes } from "@danything/arib/bytes";
+import { packetize, patSection, programMap } from "@danything/arib/synth";
 import {
   compressedIp,
   m2SectionMessage,
@@ -11,6 +12,7 @@ import {
   signalingPackets,
   tlvPacket,
 } from "@danything/arib/synth-mmt";
+import { and, inArray } from "drizzle-orm";
 
 import type { Last, Outcome } from "./epg-collect";
 import type { AgentChannel } from "./tuner";
@@ -19,7 +21,7 @@ import type { AgentChannel } from "./tuner";
  * どのチャンネルの番組表を取得するか。
  *
  * 選び方を誤ると、番組表が 7 日先まで埋まっているのに 30 分ごとの周回で毎回ほぼ全チャンネルが選ばれ、
- * 1 チャンネルぶんの上限 ([config.ts](config.ts) の epgChannelTimeout) まで開きっぱなしになる。
+ * 1 チャンネルぶんの上限 ([epg-collect.ts](epg-collect.ts) の `EPG_CHANNEL_TIMEOUT`) まで開きっぱなしになる。
  */
 const { config } = await import("./config");
 // 番組表を取得する回 (`collectOnce`) は DB に書く。置き場は一時ディレクトリに (`./fake-agent` の証明書もここ)
@@ -35,6 +37,8 @@ const {
   byTransportStream,
   collectOnce,
   drain,
+  EPG_CHANNEL_INTERVAL,
+  EPG_CHANNEL_RETRY,
   endedEarly,
   firstSweepDone,
   firstSweeps,
@@ -92,7 +96,7 @@ describe("どこまで埋まっているか", () => {
     expect(reachOf(reach, channel("T16", [23608, 23611]))).toBe(WEEK);
   });
 
-  test("1 局も知らないチャンネルはまっさら扱い", () => {
+  test("局が 1 つも登録されていないチャンネルはまっさら扱い", () => {
     expect(reachOf(new Map(), channel("T16", [23608]))).toBe(0);
   });
 });
@@ -133,7 +137,7 @@ describe("pickChannels", () => {
    * 選ばれ、上限まで開きっぱなしになる
    */
   test("薄くても、行った直後は行き直さない", () => {
-    const justNow = NOW - config.epgChannelRetry + 1;
+    const justNow = NOW - EPG_CHANNEL_RETRY + 1;
 
     expect(
       pickChannels([channel("CS08", [55])], thin, () => justNow, NOW),
@@ -141,7 +145,7 @@ describe("pickChannels", () => {
   });
 
   test("休ませる時間が過ぎたら、薄いところへは行き直す", () => {
-    const before = NOW - config.epgChannelRetry - 1;
+    const before = NOW - EPG_CHANNEL_RETRY - 1;
 
     expect(
       pickChannels([channel("CS08", [55])], thin, () => before, NOW).map(
@@ -151,7 +155,7 @@ describe("pickChannels", () => {
   });
 
   test("埋まっていても、しばらく行っていなければ行く。当日ぶんは直前まで書き換わる", () => {
-    const stale = NOW - config.epgChannelInterval - 1;
+    const stale = NOW - EPG_CHANNEL_INTERVAL - 1;
 
     expect(
       pickChannels([channel("T16", [1])], full, () => stale, NOW).map(
@@ -815,6 +819,131 @@ describe("揃う前に閉じたストリーム (endedEarly)", () => {
       await collectOnce();
       // 最初の 1 回と、途中で切れた回の読み直し (`CUT_LIMIT` の 3 回)
       expect(tuned).toBe(4);
+    } finally {
+      server.stop(true);
+    }
+  });
+});
+
+/**
+ * **番組表を取得するときに、データ放送の局の PMT も読む** (`data-services.ts`・`epg.markGGuide`)。
+ * Gガイドの data_component_id (0x000A) がある局は、はじめから非表示になる
+ */
+describe("Gガイドの局を見分ける", () => {
+  test("データ放送の局の PMT に Gガイドの ES があれば Gガイドの局と書き、番組表とライブに出さない", async () => {
+    const { fakeAgentUrl, serveFakeAgent } = await import("./fake-agent");
+    const { orm } = await import("./db");
+    const { services } = await import("./schema");
+    const { shownServices } = await import("./epg");
+    const TSID = 0x7fe1;
+    const offered: AgentChannel[] = [
+      {
+        ...channel("T22", [1072]),
+        transportStreamId: TSID,
+        services: [
+          { serviceId: 1072, serviceType: 1, name: "テレ東1" },
+          {
+            serviceId: 1183,
+            serviceType: 192,
+            name: "Ｇガイド",
+            partialReception: false,
+          },
+          {
+            serviceId: 1184,
+            serviceType: 192,
+            name: "テレ東データ",
+            partialReception: false,
+          },
+        ],
+      },
+    ];
+    const tuner = {
+      index: 0,
+      name: "PX-MLT5PE",
+      types: ["GR"],
+      disabled: false,
+      rank: 0,
+      device: "it930x:1-1:0",
+      pin: "it930x:1-1:0",
+      lnb: null,
+      channel: null,
+      users: [],
+      error: null,
+      signal: null,
+    };
+    /** データの ES の記述子 (部品タグとデータ符号化方式記述子) */
+    const data = (tag: number, componentId: number) => [
+      0x52,
+      0x01,
+      tag,
+      0xfd,
+      0x02,
+      componentId >> 8,
+      componentId & 0xff,
+    ];
+    const ts = concatBytes([
+      packetize(
+        0x0000,
+        patSection(
+          [
+            [1072, 0x01f0],
+            [1183, 0x01f8],
+            [1184, 0x01f9],
+          ],
+          TSID,
+        ),
+      ),
+      packetize(
+        0x01f8,
+        programMap(1183, 0x1fff, [
+          [0x0d, 0x0740, data(0x40, 0x000c)],
+          [0x0d, 0x0741, data(0x41, 0x000a)],
+        ]),
+      ),
+      packetize(
+        0x01f9,
+        programMap(1184, 0x1fff, [[0x0d, 0x0750, data(0x40, 0x000c)]]),
+      ),
+    ]);
+    const server = serveFakeAgent((request) => {
+      const url = new URL(request.url);
+      if (url.pathname === "/denpa/channels") return Response.json(offered);
+      if (url.pathname === "/denpa/tuners")
+        return Response.json({ tuners: [tuner], detected: false });
+      if (url.pathname === "/denpa/stream")
+        return new Response(ts, {
+          headers: { "Content-Type": "video/MP2T" },
+        });
+      return new Response("not found", { status: 404 });
+    });
+    try {
+      config.agentUrl = fakeAgentUrl(server.port ?? 0);
+      await collectOnce();
+      const [tv, gguide, plain] = [1072, 1183, 1184].map((id) =>
+        serviceKey(NETWORK, id, "GR"),
+      ) as [number, number, number];
+      const ids = [tv, gguide, plain];
+      expect(
+        orm()
+          .select({ id: services.id, gguide: services.gguide })
+          .from(services)
+          .where(inArray(services.id, ids))
+          .orderBy(services.id)
+          .all(),
+      ).toEqual([
+        { id: tv, gguide: null },
+        { id: gguide, gguide: true },
+        { id: plain, gguide: false },
+      ]);
+      expect(
+        orm()
+          .select({ id: services.id })
+          .from(services)
+          .where(and(shownServices(), inArray(services.id, ids)))
+          .orderBy(services.id)
+          .all()
+          .map((row) => row.id),
+      ).toEqual([tv, plain]);
     } finally {
       server.stop(true);
     }

@@ -78,6 +78,8 @@ PR を出して自分でマージします。急ぐときは Actions から手�
 **ワーカーごとに denpa と偽エージェントと偽通知先と偽 EPGStation と偽 EpgTimerSrv を 1 式ずつ立てます** (`tests/stack.ts`)。
 ポートも置き場も DB も別なので、同時に走るファイル同士は互いに見えません (12 コアで 2 分半 → 50 秒)。
 
+- 定期処理 (番組表の取得・局の取り込み・片付けなど) は止め、テストがボタンや API で走らせる。間隔と番組表を読む待ち時間は、
+  テストだけが使う `DENPA_TEST_TIMING` で差し替える (`src/lib/server/test-timing.ts`。使う人向けの設定ではないので config.md には載せない)
 - ファイルの中は順番 (`fullyParallel: false`)。前のテストが作った予約や録画を次が当てにしてよい
 - ファイルをまたいでは当てにできない。実体のある録画が要るテストは `recordOne()` で自分のぶんを録る
 - アプリは開発サーバではなく組んだもの (`bun run build` → `adapter-bun`) をワーカーの数だけ
@@ -171,10 +173,10 @@ main は ruleset の必須チェックで守ってあります。`check`・`unit
 - test.yml・ci-changes.sh・`.github/actions/` (いくつもの workflow が使う composite action)・global.json を触ったときは全部回します。bundle を回すときは windows・macos・android も回します (配布物を確かめるジョブがそちらで組んだエージェントを使い、Android の APK にも同じ denpa 本体を入れる)
 - 回したか飛ばしたかは `changes` ジョブの Summary に出ます。`changes` が落ちたときも、必須チェックのジョブは回します
 - e2e だけはジョブを走らせ、`changes` を待たずにそれぞれのジョブの最初の段で決めて、中身の段を飛ばします。E2E がいちばん長いので、始まりを遅らせないためです
-- `check`・`unit`・`agent`・`agent-conformance`・`agent-asicen-mock`・`install-linux`・`talos` は `changes` の後に始めます。ランナーの同時に動く数 (20 台) を超えたときに、E2E が先にランナーを取るためです (「並べて流す」)
 - CodeQL の C# の解析は、PR が `agent/`・`tray/`・C# のファイル・global.json・codeql.yml を触っていなければ飛ばします (codeql.yml の `language-paths`。中身は 5ym/repo-config の共有の workflow)。
   matrix の 1 つだけはジョブの `if` で飛ばせないので、ジョブは走らせて解析の段を飛ばします。main への push と週 1 回の実行では全部解析します
 - `check`・`unit`・`agent`・`agent-conformance`・`agent-asicen-mock`・`install-linux`・`talos` はいつも回します。どれも ubuntu のランナーで 1 分ほどです。
+  `changes` の後に始めるのは、ランナーの同時に動く数 (20 台) を超えたときに E2E が先にランナーを取るためです ([並べて流す](#並べて流す))。
   単体テストは `--parallel=2` で 2 つのプロセスに分けて流します (3 つ以上にすると、時間を測るテストが CPU の取り合いで落ちる)
 - ジョブが読むファイルを足したら、ci-changes.sh の一覧にも足します。足さないと、そのファイルだけを触った PR でジョブの中身が回りません
 
@@ -267,13 +269,14 @@ X に載せる短い画面録画は `scripts/capture-demo.ts` で撮ります。
 ```sh
 docker compose run --rm docs bun scripts/capture-demo.ts hide-service      # 局を非表示にする
 docker compose run --rm docs bun scripts/capture-demo.ts jikkyo-comments   # 実況のコメントを流して書き込む
+docker compose run --rm docs bun scripts/capture-demo.ts eew               # 緊急地震速報で NHK総合に切り替え、「元に戻す」で戻す
 ```
 
 `jikkyo-comments` のコメントは偽の denpa-hub (`tests/fake/denpa-hub.ts`) から流し、本文はスクリプトの中で作った文です。
 世帯は偽の hub でニコニコと連携してから撮ります。勢いは画面からの呼び出しに作り物の数を返すので、denpa のサーバは NX-Jikkyo に繋ぎません。
 
 出力は `docs/images/.capture/demo/<場面>.mp4` で、コミットしません。1920×1080・30 fps・H.264・音声なしで、140 秒を超えると止まります。
-カーソルはページに描いた矢印で、押すときはそこまで動かしてから同じ座標で押します。場面を足すときは `SCENES` に足します
+カーソルはページに描いた矢印で、押すときはそこまで動かしてから同じ座標で押します。場面を足すときは `SCENES` に足します。
 
 ### Windows のエージェントの署名
 
@@ -319,7 +322,7 @@ CM 検出 (`cm-decide`・`logo-detect` など) の調整も `packages/arib/` の
 乗っ取られた workflow から勝手に公開されないよう、npm 側ではこの workflow に `npm stage publish` だけを許しています。
 ステージに置いた時点で `arib-v<バージョン>` のタグが付くので、確定せずに却下したら、次は `version` を上げて出し直します。
 リポジトリの中では `exports` が TypeScript のまま (`src/*.ts`) を指していて、出すときだけ `packages/arib/scripts/manifest.ts` が
-組んだ `dist/` に向け直します
+組んだ `dist/` に向け直します。
 
 ## イメージ
 
@@ -358,7 +361,7 @@ denpa が起動するのは ffmpeg / ffprobe だけで、シェルを通しま�
 
 ### 外から持ってくるものはバージョンで固定する
 
-ffmpeg・SVT-AV1・Opus・Mesa・Rockchip MPP・Denpa Font は、どれも
+ffmpeg・SVT-AV1・Opus・x265・Mesa・Rockchip MPP・Denpa Font は、どれも
 `ARG` / `ENV` にバージョン (タグかコミット) を書いてから取ってきます。同じコミットからビルドすれば同じ中身になります。
 ASICEN 系の機材の子プロセスに組み込む asicen-userland は `agent/asicen/build.sh` に (Linux のイメージ・Windows・Mac・Android のアプリで同じ)、Android 向けのエージェントに入れる OpenSSL は `.github/openssl-android.sh` に、NDK は `.github/workflows/android.yml` に、Android のアプリの AGP と依存は `android/gradle/libs.versions.toml` に、アプリに入れる bun は `.github/bun-android.sh` にバージョンを書いています。
 アプリに入れる ffmpeg は Dockerfile の `ffmpeg` 段からバージョンと部品を読み、x264・dav1d・zimg のバージョンは `.github/ffmpeg-android.sh` に書いています (Mac の `ffmpeg-macos.sh` と同じ)。
@@ -398,7 +401,7 @@ PATH=/opt/ndk/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH OPENSSL_ROOT_DIR=/
 使い方は [install-android.md](install-android.md)、エージェントとの取り決めは [agent.md](agent.md#android-でアプリから-usb-を受け取る) にあります。
 
 - Kotlin で、Android の標準の API (`android.*`) だけで書きます。AndroidX も使わず、APK に入る依存は Kotlin の標準ライブラリだけです。
-  Gradle・AGP・Kotlin・compileSdk・JDK・依存は、その時点の最新の安定版にします。上げるのは Renovate です (JDK は `renovate.json` の注釈で追う)
+  Gradle・AGP・Kotlin・compileSdk・JDK・依存は、その時点の最新の安定バージョンにします。上げるのは Renovate です (JDK は `renovate.json` の注釈で追う)
 - エージェントは `android/agent-libs/<ABI>/libdenpa_agent.so` に置くと APK に入ります (`DENPA_AGENT_LIBS` で別の置き場も渡せます)。
   入れるときに `nativeLibraryDir` へ展開させ (`useLegacyPackaging`)、そこから exec します。Android 10 からは、アプリのデータの置き場のファイルは実行できません
 - asicen-userland は `android/asicen-userland/` に置くと APK に入ります (`DENPA_ASICEN` で別の置き場も渡せます)。`bash .github/asicen-android.sh android/asicen-userland <組んだもの> arm64 x86_64` が、

@@ -486,7 +486,7 @@ internal sealed class Tc90522Terrestrial : Tc90522Frontend, ITc90522Receiver
     public override bool Tune(ChannelTable.Tuning tuning)
     {
         if (tuning.Satellite || tuning.Cable || tuning.IsdbC) throw Refuse(tuning, "地上波");
-        var khz = It930xTuner.Khz(tuning.Frequency);
+        var khz = ChannelTable.Khz(tuning.Frequency);
         if (khz is < R850.MinKhz or > R850.MaxKhz) throw new IOException($"地上波の周波数は {R850.MinKhz}〜{R850.MaxKhz} kHz です ({khz} kHz)");
         _tuned = false;
         _attempted = true;
@@ -663,8 +663,8 @@ internal sealed class Tc90522Board : IIt930xBoard
                 foreach (var each in _receivers) each.InitTuner();
                 /*
                  * これから開く受信機を除く 3 つをスリープにする (仕様書 3.1 の 3)。その前に TS の端子を止める (仕様書 3.5 の「止める」の値。3.1 には無い)。
-                 * このあと機材がブリッジの入力を全部開けるので、選局しない復調器が電源を入れたときの端子のままでも、入力にデータが入らないようにする念のため。
-                 * PX-Q3PE4 で、電源を入れただけで初期化していない TC90522 の入力を開けると溢れ、電源を抜くまで TS が出なくなった (2026-11-11。It930xDevice.OpenInputs)。
+                 * 選局したあとに機材がブリッジの入力を全部開けるので、選局しない復調器が電源を入れたときの端子のままでも、入力にデータが入らないようにする念のため。
+                 * PX-Q3PE4 で、電源を入れただけで初期化していない TC90522 の入力を開けると溢れ、電源を抜くまで TS が出なくなった (2026-11-11。It930xDevice.Flow)。
                  * 受信機が 1 つの機種 (Tc90522Single) も、開くときに TS の端子を止めてからスリープにしている
                  */
                 for (var other = 0; other < _receivers.Length; other++)
@@ -804,7 +804,7 @@ internal sealed class Tc90522Single : Tc90522Frontend, IIt930xBoard
             {
                 try
                 {
-                    _power(false);
+                    PowerOff();
                 }
                 catch (Exception cleanup) when (cleanup is IOException or ObjectDisposedException)
                 {
@@ -825,15 +825,25 @@ internal sealed class Tc90522Single : Tc90522Frontend, IIt930xBoard
             if (!_open) return;
             _open = false;
             _mode = _attempt = Mode.None;
-            _power(false);
+            PowerOff();
         }
+    }
+
+    /// <summary>
+    /// 電源を切って 20 ms 待つ。すぐ開き直しても、切る → 20 ms → 入れる、の順と待ちが開くときと同じになる (IT930x の仕様書 7.2。
+    /// 電源を入れ直して初期化をやり直すときも、ここを通る)
+    /// </summary>
+    private void PowerOff()
+    {
+        _power(false);
+        Sleep(20);
     }
 
     public override bool Tune(ChannelTable.Tuning tuning)
     {
         if (tuning.Cable || tuning.IsdbC) throw Refuse(tuning, _rt710 is null ? "地上波" : "地上波と衛星");
         if (tuning.Satellite) return _rt710 is { } rt710 ? TuneSatellite(tuning, rt710) : throw Refuse(tuning, "地上波");
-        var khz = It930xTuner.Khz(tuning.Frequency);
+        var khz = ChannelTable.Khz(tuning.Frequency);
         if (khz is < R850.MinKhz or > R850.MaxKhz) throw new IOException($"地上波の周波数は {R850.MinKhz}〜{R850.MaxKhz} kHz です ({khz} kHz)");
         _mode = Mode.None;
         _attempt = Mode.Terrestrial;

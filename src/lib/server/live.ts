@@ -27,6 +27,7 @@ import {
 } from "@danything/arib/ait";
 import { pmtAudios } from "@danything/arib/bml";
 import type { ResponseMessage } from "@danything/arib/bml-protocol";
+import { concatBytes } from "@danything/arib/bytes";
 import {
   CAPTION_TEXT_VERSION,
   type CaptionLanguage,
@@ -46,6 +47,7 @@ import {
   parseAudios,
   pickTrack,
 } from "#lib/arib.js";
+import { CODEC_LABEL } from "#lib/hw.js";
 import { LIGHT_NOTE } from "#lib/live-adapt.js";
 import {
   autoOrder,
@@ -104,6 +106,7 @@ import {
   peekPmt,
   PMT_WAIT,
   programSpec,
+  PsiHead,
   rawCaptionArgs,
   textFrame,
   TrackList,
@@ -124,6 +127,9 @@ import { config } from "./config";
 import { scrambledLiveNotice } from "./contracts";
 import { AutoStartWatch, DataBroadcast } from "./databroadcast";
 import { orm } from "./db";
+import { type Held, holdUse } from "./device-use";
+import { liveDevices, queuePressure } from "./encode-choice";
+import { CPU } from "./encode-room";
 import { aribServiceId, deinterlace } from "./encoder";
 import { followOnAir } from "./epg";
 import { emit, type Yielded } from "./events";
@@ -137,8 +143,10 @@ import {
   liveHwArgs,
   nvencBusy,
 } from "./hwenc";
+import { softwareRungs, type UseForm } from "./live-load";
 import { MmtLive, type MmtOut } from "./live-mmt";
 import { tunerOf, yieldedTo } from "./live-yield";
+import { measureYield } from "./measure-signals";
 import {
   InputGaps,
   PACE_CHECK,
@@ -160,7 +168,7 @@ import { hasVideo, programs, recordings, services } from "./schema";
 import { LastingScramble, mediaPids } from "./scramble";
 import { settings } from "./settings";
 import { chunks, endInput, lines, sideOutput } from "./stream";
-import { holdTranscode, transcodeRoom } from "./transcode";
+import { perDevice, transcodeRoom } from "./transcode";
 import {
   openWhenFree,
   pinGone,
@@ -529,7 +537,7 @@ function broadcastFilters(smooth: boolean): string[] {
  * ## H.264
  *
  * `-tune zerolatency` で B フレームを作らない (作ると必ず遅れる)。
- * **どの端末でも出る**ので、知らない指示の受け皿 (`parseCommand`)。
+ * **どの端末でも出る**ので、未対応の指示の受け皿 (`parseCommand`)。
  *
  * ## AV1
  *
@@ -569,8 +577,8 @@ function broadcastFilters(smooth: boolean): string[] {
  *
  * ## H.265
  *
- * **GPU でだけエンコードする** (ソフトウェアのエンコーダを組んでいない。`#lib/hw.ts` の `SOFTWARE_CODECS`)。
- * GPU が無いのにリクエストされたら例外にする。選局の指示を受けるところで H.264 に替えてあるので (`attend`)、ふつうは来ない。
+ * GPU があれば GPU で、無ければソフトウェアの x265 でエンコードする (`softwareArgs`。AV1 を再生できない端末にだけ)。ソフトウェアで流してよいかは選ぶ所
+ * (`softwareEncodes`) が決め、引数を組む所は決めない。測る側が、測る前に全部の候補の引数を組むため (`encode-measure.ts`)。
  * コンテナ内のタグは、ffmpeg には `hev1` で書かせ、サーバが `hvc1` にして配る (`HEV1`)。
  * 音声は H.264 と同じ AAC (`audioArgs`)
  *
@@ -632,7 +640,6 @@ export function videoArgs(
       ],
     };
   }
-  if (codec === "hevc") throw new Error("H.265 は GPU でだけエンコードします");
   return {
     input: [],
     filter: interlaced ? broadcastFilters(smooth).join(",") : "",
@@ -640,19 +647,56 @@ export function videoArgs(
   };
 }
 
-/** ソフトウェアでエンコードするときの `-c:v` から (上の説明) */
-function softwareArgs(codec: Exclude<LiveCodec, "hevc">, gop = "60"): string[] {
+/**
+ * ソフトウェアでエンコードするときの `-c:v` から (上の説明)。`cap` は段を下げたときのビットレートの上限 (bit/s。`rungVideo`)。
+ * 段 0 は null。H.264 の段 1〜3 は `rungX264` で、ここには来ない
+ */
+function softwareArgs(
+  codec: LiveCodec,
+  gop = "60",
+  cap: number | null = null,
+): string[] {
   if (codec === "av1") {
-    // -g は H.264 と揃える。合流の待ちはキーフレームの間隔で決まる
+    /*
+     * -g は H.264 と揃える。合流の待ちはキーフレームの間隔で決まる。段 1〜3 は同じ preset と `lookahead=0` に、録画と同じ crf 37 と
+     * 段の上限を付ける (上限つきの crf。SVT-AV1 の `mbr`)。preset 12 は録画の preset 8 と画質が違い、画質は測っていない
+     */
     return [
       "-c:v",
       "libsvtav1",
       "-preset",
       "12",
+      ...(cap === null ? [] : ["-crf", "37", "-maxrate", String(cap)]),
       "-g",
       gop,
       "-svtav1-params",
       "lookahead=0",
+    ];
+  }
+  if (codec === "hevc") {
+    /*
+     * **x265 は AV1 を再生できない端末のためのもの** (docs/encode.md)。x264 の段 0 と同じ考え方で、`-tune zerolatency` で
+     * B フレーム・先読み・フレームのスレッドを切る。フレームのスレッドを切ると並列は行 (WPP) だけになり速さが落ちるが、
+     * 戻すと遅れが数コマ増える。間に合うかは測った結果で決める。`open-gop=0` はキーフレームを IDR にするため
+     * (共有しているライブに途中から入る人はキーフレームから受け取る)。`repeat-headers=1` はパラメータセットをキーフレームごとに
+     * ストリームにも入れ、`mp4/hvc1.ts` が GPU と同じく `hvcC` を作り直せるようにする。`lookahead-slices=0` は、`-tune zerolatency` で先読みを切ってあり使わないもの。720p より低い段で x265 が切ると警告を出すため、先に切る。`log-level=warning` は info の数行を減らすため
+     * (ライブは入力の情報を ffmpeg の info の出力から読む)。crf 28 は x265 の既定で、段 1〜3 だけ段の上限と組む
+     */
+    return [
+      "-c:v",
+      "libx265",
+      "-preset",
+      "ultrafast",
+      "-tune",
+      "zerolatency",
+      "-x265-params",
+      "open-gop=0:repeat-headers=1:lookahead-slices=0:log-level=warning",
+      ...(cap === null
+        ? []
+        : ["-crf", "28", "-maxrate:v", String(cap), "-bufsize:v", String(cap)]),
+      "-g",
+      gop,
+      ...HEV1,
     ];
   }
   /*
@@ -720,8 +764,8 @@ function softwareArgs(codec: Exclude<LiveCodec, "hevc">, gop = "60"): string[] {
  *   低いビットレートでは粗さが目立つ。`-tune zerolatency` は段 0 と同じ (B フレームを作らない)
  * - **GPU** は段の上限を渡す (`hwenc.liveHwArgs` の `cap`)。デコードから GPU に載せる VA-API・QSV は GPU の上で縮め (`scale_vaapi`・`vpp_qsv`)、
  *   それ以外は CPU で縮めてから渡す
- * - **ソフトウェアでエンコードするのは H.264 だけ。** SVT-AV1 は段を下げても重く、H.265 はソフトウェアのエンコーダを組んでいない。
- *   コーデックの選び方は `rungCodec`
+ * - **SVT-AV1 と x265 は段 0 の引数に段の上限を付ける** (`softwareArgs`)。引数はどのコーデックでも組み、ソフトウェアで流してよいかは
+ *   選ぶ所 (`softwareEncodes`) が決める。コーデックの選び方は `rungCodec`
  */
 function rungVideo(
   codec: LiveCodec,
@@ -760,9 +804,12 @@ function rungVideo(
       ],
     };
   }
-  if (!softwareEncodes(codec, rung))
-    throw new Error("段を下げた変換のソフトウェアは H.264 だけです");
-  return { input: [], filter: cpu.join(","), encoder: rungX264(bps, gop) };
+  return {
+    input: [],
+    filter: cpu.join(","),
+    encoder:
+      codec === "h264" ? rungX264(bps, gop) : softwareArgs(codec, gop[1]!, bps),
+  };
 }
 
 /** 段を下げた変換のソフトウェアの H.264 (`rungVideo` の説明。上限つきの crf) */
@@ -796,7 +843,8 @@ function rungX264(bps: number, gop: string[]): string[] {
  * - インタレ解除は要らない (プログレッシブ)。段 0 は 60 コマ、遅れたとき (`half`) と段 1〜3 は 29.97 コマに間引く
  * - デコードは CPU。GPU でエンコードするときも、縮めて直したものを渡す (`liveHwArgs` の `full` を外す)。
  *   HEVC 10 ビットの 4K を実時間でデコードできるかはサーバの CPU で決まり、遅れたら今の決まり (`lighten`) で軽くする
- * - エンコーダは TS の局と同じ (段 0 はソフトウェアの x264 か SVT-AV1、段 1〜3 は上限つきの x264)。H.265 にはエンコードしない
+ * - エンコーダは TS の局と同じ (段 0 はソフトウェアの x264 か SVT-AV1、段 1〜3 は上限つきの x264 か SVT-AV1)。4K の局は
+ *   ソフトウェアの AV1 を段 1〜3 で選ばない (`softwareFits`) が、引数を組む所でもコーデックを取り違えない。H.265 にはエンコードしない
  *   (4K の局の `hevc` は詰め替えだけ。`#lib/live-choice.ts` の `BroadcastCodec`)
  */
 export function uhdVideoArgs(
@@ -825,15 +873,16 @@ export function uhdVideoArgs(
       encoder: ["-c:v", ...gpu.encoder, "-g", gop],
     };
   }
-  if (cap !== null) {
-    if (!softwareEncodes(codec, rung))
-      throw new Error("段を下げた変換のソフトウェアは H.264 だけです");
+  // 段 1〜3 は `rungVideo` と同じく、H.264 は上限つきの x264、AV1 は SVT-AV1 に段の上限を付ける
+  if (cap !== null)
     return {
       input: [],
       filter: cpu.join(","),
-      encoder: rungX264(cap.bps, ["-g", gop]),
+      encoder:
+        codec === "h264"
+          ? rungX264(cap.bps, ["-g", gop])
+          : softwareArgs(codec, gop, cap.bps),
     };
-  }
   return {
     input: [],
     filter: cpu.join(","),
@@ -842,22 +891,55 @@ export function uhdVideoArgs(
 }
 
 /**
- * **段を下げた変換のコーデック。** `autoOrder` (エンコード済みの順。AV1 → H.265 → H.264) のうち、端末が再生できて (`playable`)
- * GPU でエンコードできる最初のもの。無ければソフトウェアの H.264 (`rungVideo`)。
+ * 段を下げた変換のコーデックをどこでエンコードできるか (`rungCodec` の `pick`)。GPU ならその経路、ソフトウェアなら `"software"`、
+ * 使えなければ null
+ */
+type RungWay = LiveHw | "software" | null;
+
+/** 段を下げた変換のコーデックの選び方 (`rungCodec`) */
+export interface RungChoice {
+  /** 下げた段 */
+  rung: Rung;
+  /**
+   * 端末が送ってきた再生できるコーデック (`parsePlayable`)。送っていなければ null で、ソフトウェアの H.265 を選ばない (`softwareFor`)。
+   * 省けば `rungCodec` に渡した並び
+   */
+  stated?: readonly LiveCodec[] | null;
+  /** 残りに数えないもの (抜ける今のセッション・先回りしただけのセッション) */
+  except?: readonly Held[];
+  /** 同じ局・同じ段・そのコーデックのセッションがもう動いているか (共有すれば何も使わない)。録画を観る画面は省く */
+  shared?: (codec: LiveCodec) => boolean;
+  /** どこでエンコードできるかの引き方。テストで差し替えるときだけ渡す */
+  pick?: (codec: LiveCodec, interlaced: boolean, rung: Rung) => RungWay;
+}
+
+/**
+ * **段を下げた変換のコーデック。** `autoOrder` (エンコード済みの順。AV1 → H.265 → H.264) のうち、端末が再生できて (`playable`)、
+ * 変換の残りのある GPU でエンコードできるか、ソフトウェアでエンコードしてよくて (`softwareFor`) CPU に残りがあるか同じセッションが
+ * もう動いている、最初のもの (`roomyLiveHw`)。無ければ H.264 (残りのある GPU か、ソフトウェア。`rungVideo`)。
  *
  * 回線が細いときの話なので、同じ画質で小さい順に採る。RK3588 なら AV1 はエンコードできないので飛ばし、端末が H.265 を
- * 再生できれば hevc_rkmpp、できなければ h264_rkmpp になる。`pick` はテストで差し替えるときだけ渡す
+ * 再生できれば hevc_rkmpp、できなければ h264_rkmpp になる。GPU が録画とライブで埋まっていれば、AV1 と H.265 は飛ばす
+ * (空きの無い GPU を選ぶと、段を下げられないか 503 になる)。CPU の残りは、段を下げるときに抜ける今のセッション (`except`) を除いて見る
  */
 export function rungCodec(
   playable: readonly LiveCodec[],
   interlaced: boolean,
-  pick: (
-    codec: LiveCodec,
-    interlaced: boolean,
-  ) => LiveHw | null = liveHwAvailable,
+  choice: RungChoice,
 ): LiveCodec {
+  const pick =
+    choice.pick ??
+    ((codec: LiveCodec, progressive: boolean, rung: Rung) =>
+      roomyLiveHw(codec, progressive, rung, {
+        except: choice.except ?? [],
+        playable: choice.stated === undefined ? playable : choice.stated,
+        shared: choice.shared,
+      }));
   for (const codec of autoOrder("encoded")) {
-    if (playable.includes(codec) && pick(codec, interlaced) !== null)
+    if (
+      playable.includes(codec) &&
+      pick(codec, interlaced, choice.rung) !== null
+    )
       return codec;
   }
   return "h264";
@@ -871,65 +953,90 @@ export function rungCodec(
 export function liveRungCodec(
   playable: readonly LiveCodec[],
   broadcast: BroadcastCodec,
-  pick?: Parameters<typeof rungCodec>[2],
+  choice: RungChoice,
 ): LiveCodec {
   return broadcast === "hevc"
     ? rungCodec(
         playable.filter((codec) => codec !== "hevc"),
         false,
-        pick,
+        choice,
       )
-    : rungCodec(playable, true, pick);
+    : rungCodec(playable, true, choice);
 }
 
 /**
- * **TS で送る 4K の局と PMT で分かったあとのコーデック** (`Session.runEncode`)。ライブの段を下げた H.265 だけを、4K の局として
- * 段を下げるコーデックに選び直す (`liveRungCodec`)。4K の局の H.265 は放送の HEVC を写すもので、段を下げられない。
- * `playable` が null (端末が送っていない) なら H.264。追っかけ (`live` が false) とほかの形式はそのまま
+ * **TS で送る 4K の局と PMT で分かったあとのコーデック** (`Session.runEncode`)。4K の局として出せないものを選び直す。
+ *
+ * - 段を下げた H.265 と、GPU に載らない段を下げた AV1 は、4K の局として段を下げるコーデックに選び直す (`liveRungCodec`)。
+ *   4K の局の H.265 は放送の HEVC を写すもので段を下げられず、ソフトウェアの AV1 は 4K の局で使わない (`softwareFits`)
+ * - GPU に載らない段 0 の AV1 は、端末が H.264 を再生できるか分からない (`playable` が null) か再生できるなら H.264。
+ *   H.264 を再生できない端末には AV1 のまま (今までどおりソフトウェアの SVT-AV1)
+ *
+ * `playable` が null (端末が送っていない) なら、段を下げたものも H.264。追っかけ (`live` が false) とほかの形式はそのまま。
+ * `gpu` はテストで差し替えるときだけ渡す
  */
 export function hevcTsCodec(
   codec: StreamCodec,
   rung: Rung,
   live: boolean,
-  playable: readonly LiveFormat[] | null,
-  pick?: Parameters<typeof rungCodec>[2],
+  playable: readonly LiveCodec[] | null,
+  choice: Omit<RungChoice, "rung" | "stated"> = {},
+  gpu: (codec: LiveCodec) => boolean = (c) =>
+    liveHwAvailable(c, false) !== null,
 ): StreamCodec {
-  if (!live || codec !== "hevc" || rung === 0) return codec;
-  return liveRungCodec(
-    (playable ?? []).filter((format): format is LiveCodec => format !== "raw"),
-    "hevc",
-    pick,
-  );
+  if (!live || (codec !== "hevc" && codec !== "av1")) return codec;
+  if (codec === "av1" && gpu("av1")) return codec;
+  if (rung !== 0)
+    return liveRungCodec(playable ?? [], "hevc", {
+      ...choice,
+      rung,
+      stated: playable,
+    });
+  if (codec === "av1" && (playable === null || playable.includes("h264")))
+    return "h264";
+  return codec;
 }
 
 /**
  * 端末が再生できるコーデック (`tune`・`chase` の `playable`、HTTP の `?playable=`)。配列でも `,` 区切りでもよい。
- * ほかの値は捨てる。**省かれたら、リクエストされたコーデックと H.264** (H.264 はどの端末でも再生できる)
+ * ほかの値は捨てる。**省かれたら null** (分からない)。null のままソフトウェアの H.265 を選ばない所 (`softwareFor`) に渡し、
+ * 段を下げるコーデックを選ぶ所にはリクエストされたコーデックと H.264 で埋めて渡す (`playableOr`)
  */
-export function parsePlayable(value: unknown, codec: LiveCodec): LiveCodec[] {
+export function parsePlayable(value: unknown): LiveCodec[] | null {
   const listed = Array.isArray(value)
     ? value
     : typeof value === "string" && value !== ""
       ? value.split(",").map((item) => item.trim())
       : null;
-  const known = (listed ?? [codec, "h264"]).filter(
+  if (listed === null) return null;
+  const known = listed.filter(
     (item): item is LiveCodec =>
       item === "h264" || item === "hevc" || item === "av1",
   );
   return [...new Set(known)];
 }
 
+/** 端末が送ってこなかった再生できるコーデックを、リクエストされたコーデックと H.264 で埋める (H.264 はどの端末でも再生できる) */
+export function playableOr(
+  playable: readonly LiveCodec[] | null,
+  codec: LiveCodec,
+): LiveCodec[] {
+  return playable === null
+    ? [...new Set([codec, "h264" as const])]
+    : [...playable];
+}
+
 /**
  * **段を下げたライブのセッションに要る枠** (`transcode.ts`)。段 0 と、もう動いている同じ段のセッションに入るとき (`shared`) は
- * 使わない (何もしない関数を返す)。段 1〜3 を新しくエンコードするときは 1 本ぶん取り、埋まっていれば null。
- * 段 0 のライブは今までどおり数えない。`hold` はテストで差し替えるときだけ渡す
+ * 使わない (`NO_SLOT`)。段 1〜3 を新しくエンコードするときは 1 本ぶん取り (`hold`。ふつうは `holdTranscode`)、どこにも残りが無ければ null。
+ * 段 0 のライブは枠を取らない (断らない)
  */
 export function rungSlot(
   rung: Rung,
   shared: boolean,
-  hold: () => (() => void) | null = holdTranscode,
-): (() => void) | null {
-  if (rung === 0 || shared) return () => undefined;
+  hold: () => Slot | null,
+): Slot | null {
+  if (rung === 0 || shared) return NO_SLOT;
   return hold();
 }
 
@@ -938,28 +1045,88 @@ export function rungSlot(
  * を起こさないため (抜けると映像が切れ、今の段にも戻れない)。
  *
  * - `hold` … 同じ段を共有するか、枠が空いている。そのまま取る
- * - `leave` … 空いていないが、観ているのが自分だけの段を下げたセッションから移る (`leaving`)。抜ければ 1 つ空くので、抜けてから取る
+ * - `leave` … 空いていないが、観ているのが自分だけのセッションから移り、抜ければ空く (`afterLeaving`)。抜けてから取る
  * - `stay` … 空かない。段を下げずに今のまま
  *
- * @param room いま空いている本数 (`transcode.transcodeRoom`。上限を下げた直後は負になりうる)
+ * @param room いま空いている本数 (`transcode.transcodeRoom`)
+ * @param afterLeaving 今のセッションから抜けたときに空いている本数。抜けられない (ほかの人も観ている) なら null
  */
 export function rungPlan(o: {
   shared: boolean;
   room: number;
-  leaving: boolean;
+  afterLeaving: number | null;
 }): "hold" | "leave" | "stay" {
   if (o.shared || o.room > 0) return "hold";
-  if (o.leaving && o.room + 1 > 0) return "leave";
+  if (o.afterLeaving !== null && o.afterLeaving > 0) return "leave";
   return "stay";
 }
 
 /**
- * **このコーデックをソフトウェアでエンコードしてよいか。** H.264 はいつも、AV1 は段 0 だけ (SVT-AV1 は段を下げても重い)、
- * H.265 はいつも駄目 (ソフトウェアのエンコーダを組んでいない)。駄目なものは GPU が失敗してもソフトウェアに切り替えず、
+ * **このコーデックと段を、ソフトウェアで流せるか** (測った結果で決まり、CPU とメモリの残りは見ない)。
+ * メニューと自動に並べるもの (`liveRealtime`。GPU に載るもののあとに並べる) はこれだけを見る。いま始めてよいかは、始める所が CPU の残りで決める (`transcodeRoom`)。
+ *
+ * - H.264 はいつも真
+ * - AV1・H.265 は、1080i の MPEG-2 を変換するとき (`interlaced`) だけ。4K の局とエンコード済みの録画は偽 (測ったのは 1080i の MPEG-2 で、
+ *   HEVC・AV1 をデコードする重さは入っていない)
+ * - 測った結果で使える段 (`live-load.softwareRungs`。設定の「詳しく」と同じ決まり)。H.265 は「使わない」を選んでおらず、
+ *   同じ段で AV1 を GPU かソフトウェアで出せる段だけ
+ *
+ * `devices` はテストで差し替えるときだけ渡す
+ */
+export function softwareFits(
+  codec: LiveCodec,
+  rung: Rung,
+  interlaced: boolean,
+  devices: HwDevice[] = hwEncode().devices,
+): boolean {
+  if (codec === "h264") return true;
+  if (!interlaced) return false;
+  return softwareRungs(
+    codec,
+    devices,
+    () => liveHwAvailable("av1", true, devices) !== null,
+  ).usable.has(rung);
+}
+
+/**
+ * **このコーデックをソフトウェアでエンコードしてよいか。** H.264 はいつも、AV1 は段 0 ならいつも (今までの SVT-AV1。速さは見ない)、
+ * ほかは流せると測った段だけ (`softwareFits`。段を下げた AV1 と H.265)。使えないものは GPU が失敗してもソフトウェアに切り替えず、
  * そこで止めて失敗した方式を覚える (`Session.runEncode`・`server/playback.ts` の `withFallback`)
  */
-export function softwareEncodes(codec: LiveCodec, rung: Rung): boolean {
-  return codec === "h264" || (codec === "av1" && rung === 0);
+export function softwareEncodes(
+  codec: LiveCodec,
+  rung: Rung,
+  interlaced: boolean,
+): boolean {
+  return (
+    codec === "h264" ||
+    (codec === "av1" && rung === 0) ||
+    softwareFits(codec, rung, interlaced)
+  );
+}
+
+/**
+ * **この端末へ、このコーデックをソフトウェアでエンコードして送ってよいか。** `softwareEncodes` に、H.265 なら端末が AV1 を再生できない
+ * (`playable` に AV1 が無い) ことを足したもの。`playable` が分からない (null) ときはソフトウェアの H.265 を選ばない。
+ * AV1 を再生できる端末にソフトウェアの H.265 を出さないため (そのときは H.264)。段を下げるコーデック (`rungCodec`)、
+ * 枠を取る場所 (`transcodePlaces`)、GPU が失敗したときのソフトウェアへの切り替え (`Session.runEncode`・`withFallback`) が読む
+ */
+export function softwareFor(
+  codec: LiveCodec,
+  rung: Rung,
+  interlaced: boolean,
+  playable: readonly LiveCodec[] | null,
+): boolean {
+  if (!softwareEncodes(codec, rung, interlaced)) return false;
+  return codec !== "hevc" || (playable !== null && !playable.includes("av1"));
+}
+
+/**
+ * **この設計で新しくソフトウェアで流すようにしたものか** (段を下げた AV1 と H.265)。始める前に CPU の残りと、録画のエンコードを
+ * 先にするか (`encode-choice.queuePressure`) を見る。H.264 と段 0 の AV1 は今までどおり見ない
+ */
+function newSoftware(codec: StreamCodec, rung: Rung): boolean {
+  return codec === "hevc" || (codec === "av1" && rung !== 0);
 }
 
 /**
@@ -1117,6 +1284,12 @@ export interface Light {
 }
 type LightStep = keyof Light;
 
+/**
+ * GPU のエンコーダを開く前に、止めたエンコーダの測定 (`encode-measure.ts`) が終わるのを待つ上限 (ms)。
+ * 殺した ffmpeg はふつう 1 秒かからずに終わる。ドライバで固まっても、ライブを開かないままにしない
+ */
+export const MEASURE_YIELD_WAIT = 3_000;
+
 /** 遅れがこれだけ続いたら軽くする (ms)。画面の断り書き (`adapt.ts` の `ENCODE_LAG`) より長く、1 回の重さでは動かない */
 export const LIGHT_LAG = 5_000;
 /** 軽くしたものを、作り直した次のセッションへ受け継ぐ期限 (ms)。画面がリクエストし直すまでの間 */
@@ -1251,9 +1424,6 @@ const UHD_RUNG_HEVC = "4K の録画は H.265 のまま画質を下げられま�
 /** 映像も音声も無い録画 (データ放送だけの局) の追っかけを断る文面 (`openChase`)。録り終えれば観る画面で観られる */
 const NO_MEDIA_CHASE =
   "映像も音声も無い録画は追っかけ再生できません。録画が終わると観られます";
-/** H.265 をリクエストされたが出せないので H.264 にしたときの断り書き (`attend`) */
-const HEVC_TO_H264 =
-  "H.265 を GPU でエンコードできないため、H.264 に切り替えました";
 
 /**
  * **局の映像・音声・字幕がスクランブルされたまま届いていないかを、これだけのパケットずつ数えて決める** (`Session.tap`。`LastingScramble`)。
@@ -1266,7 +1436,7 @@ const HEVC_TO_H264 =
 const SCRAMBLE_PACKETS = 500;
 /**
  * スクランブルされたまま届くのがこれだけ続いたら、スクランブルされたままと決める (ミリ秒)。エージェントは鍵を受け取れなかった ECM を
- * 2 秒ほど流れてから問い合わせ直す (`Descrambler.RetryPackets`) ので、それより長くする。未契約の局は、たいてい ffmpeg がこれより先に失敗して終了し、
+ * 2 秒ほどたってから問い合わせ直す (`Descrambler.RetryPackets`) ので、それより長くする。未契約の局は、たいてい ffmpeg がこれより先に失敗して終了し、
  * そこで決まる (`SCRAMBLE_LEAST`)。ffmpeg を通さない放送のままの経路では、未契約の局を止めるまでにこの長さがかかる
  */
 const SCRAMBLE_LASTING_MS = 3000;
@@ -1295,8 +1465,8 @@ function hwKey(codec: StreamCodec, hw: LiveHw): string {
 }
 
 /**
- * このセッションを GPU でエンコードするか。ライブの印 (`liveHwAllow`。録画の `hwAllow` は見ない) と
- * 試しのエンコード (`hwenc.liveHw`)、最近落ちたか。
+ * このセッションを GPU でエンコードするか。ライブの選び方 (`encode-choice.liveDevices`。手で選んだ `liveHwChoice` か、
+ * 測った結果で実時間に間に合う GPU。録画の `hwChoice` は見ない) と試しのエンコード (`hwenc.liveHw`)、最近落ちたか。
  * 追っかけと録画のその場の変換 (`server/playback.ts`) も使う。元がエンコード済みなら `interlaced` を false
  * (デコードからは GPU に載せない。`videoArgs`)。`devices` はテストで差し替えるときだけ渡す
  */
@@ -1309,38 +1479,57 @@ export function pickLiveHw(
 }
 
 /**
- * **ライブで H.265 を出せるか。** H.265 はソフトウェアでエンコードしないので、ライブの印 (`liveHwAllow`) で GPU に
- * 載っていて、最近落ちていないときだけ。画面のメニューと「自動」(`viewing.viewingOptions`)、選局の指示を
- * 受けるところ (`attend`。出せなければ H.264 にする) が使う。順番 (`liveTurn`) は進めない
+ * **ライブで H.265 を出せるか。** ライブの選び方で GPU に載っていて最近落ちていないか、ソフトウェアの x265 で段 0 を流せる
+ * (`softwareFits`) とき。画面のメニューと「自動」(`viewing.viewingOptions`)、HTTP の `codec=hevc` (`viewing.askedFormat`) が使う。
+ * 順番 (`liveTurn`) は進めない
  */
 export function liveHevc(devices: HwDevice[] = hwEncode().devices): boolean {
-  return liveHwAvailable("hevc", true, devices) !== null;
-}
-
-/**
- * ソフトウェアでもライブに間に合うコーデック。**H.264 (x264) だけ。** SVT-AV1 は小さな CPU では
- * 1080i のライブに追いつかないので数えない。メニューに並べず、「自動」もほかに再生できるものがあればそちらを選ぶ (`autoCodec`)
- */
-const REALTIME_SOFTWARE: LiveCodec = "h264";
-
-/**
- * **ライブでその場でエンコードできるコーデック。** エンコード済みの順 (`autoOrder("encoded")`。AV1 → H.265 → H.264) のうち、
- * ライブの印 (`liveHwAllow`) で GPU に載って最近落ちていないもの (`liveHevc` と同じ決め方) と、ソフトウェアの H.264。
- * 先頭がコーデックのメニューに並ぶ候補 (`#lib/live-choice.ts` の `shownCodec`・`hiddenCodecs`。`viewing.viewingOptions` が渡す)。「自動」もこの中から先に選ぶ (`autoCodec`)。
- * 順番 (`liveTurn`) は進めない。`devices` はテストで差し替えるときだけ渡す
- */
-export function liveRealtime(
-  devices: HwDevice[] = hwEncode().devices,
-): LiveCodec[] {
-  return autoOrder("encoded").filter(
-    (codec) =>
-      codec === REALTIME_SOFTWARE ||
-      liveHwAvailable(codec, true, devices) !== null,
+  return (
+    liveHwAvailable("hevc", true, devices) !== null ||
+    softwareFits("hevc", 0, true, devices)
   );
 }
 
 /**
- * **GPU でエンコードできるかだけを見る** (段を下げるときのコーデック選び `rungCodec`・観る画面の `playback.missingStart`)。
+ * **ライブでその場でエンコードできるコーデック。GPU に載るものが先で、ソフトウェアはそのあと。** それぞれの中はエンコード済みの順
+ * (`autoOrder("encoded")`。AV1 → H.265 → H.264)。GPU は、ライブの選び方で GPU に載って最近落ちていないもの。ソフトウェアは、
+ * 段 0 を流せるもの (`softwareFits`。H.264 はいつも)。
+ * GPU を先にするのは、CPU を録画のエンコードに残すため。ソフトウェアの SVT-AV1 は 1 本だけで測ると間に合っても、録画のエンコードと並ぶと遅れる
+ * (issue #3615。Intel N100 で QSV の H.265・H.264 より前に SVT-AV1 を並べ、メニューに AV1 だけが出た)。
+ * CPU の残りは見ない (メニューが残りで揺れず、残りが無いときも動いている同じセッションに入れるため)。
+ * 先頭がコーデックのメニューに並ぶ候補 (`#lib/live-choice.ts` の `shownCodec`・`hiddenCodecs`。`viewing.viewingOptions` が渡す)。
+ * 外と互換モードの「自動」も、この並びの順に選ぶ (`autoCodec`)。順番 (`liveTurn`) は進めない。`devices` はテストで差し替えるときだけ渡す
+ */
+export function liveRealtime(
+  devices: HwDevice[] = hwEncode().devices,
+): LiveCodec[] {
+  const order = autoOrder("encoded");
+  const gpu = order.filter(
+    (codec) => liveHwAvailable(codec, true, devices) !== null,
+  );
+  const software = order.filter(
+    (codec) => !gpu.includes(codec) && softwareFits(codec, 0, true, devices),
+  );
+  return [...gpu, ...software];
+}
+
+/**
+ * **4K の局でその場でエンコードできるコーデック** (`liveRealtime` の 4K の局の並び)。GPU に載る AV1・H.264 と、ソフトウェアの H.264。
+ * 4K の局はソフトウェアの AV1 を使わず (`softwareFits`)、H.265 にはエンコードしない (`uhdVideoArgs`)。画面は AV1 が GPU か
+ * ソフトウェアかを区別できないので、サーバが並びを分けて渡す (`viewing.viewingOptions` の `uhdCodecs`)
+ */
+export function uhdRealtime(
+  devices: HwDevice[] = hwEncode().devices,
+): LiveCodec[] {
+  return autoOrder("encoded").filter(
+    (codec) =>
+      codec === "h264" ||
+      (codec === "av1" && liveHwAvailable(codec, false, devices) !== null),
+  );
+}
+
+/**
+ * **GPU でエンコードできるかだけを見る** (`liveCodec`・遅れたときに軽くするかの判定 `lighten`・観る画面の `playback.missingStart` など)。
  * `pickLiveHw` と同じ決め方だが、順番 (`liveTurn`) は進めない。見るたびに進めると、実際に起こすエンコードの GPU の振り分けがずれる
  */
 export function liveHwAvailable(
@@ -1358,10 +1547,188 @@ function findLiveHw(
   turn: number,
   devices: HwDevice[],
 ): LiveHw | null {
-  const found = liveHw(codec, settings().liveHwAllow, turn, devices);
+  const found = liveHw(codec, turn, liveDevices(codec, devices));
   if (found === null) return null;
   const hw = interlaced ? found : { ...found, full: false };
   return liveHwFailed(codec, hw) ? null : hw;
+}
+
+/** 数える場所 (`transcode.ts`)。GPU ならデバイスの path、ソフトウェアなら CPU */
+function placeOf(hw: LiveHw | null): string {
+  return hw?.way.device ?? CPU;
+}
+
+/**
+ * **そのデバイスでライブのエンコードができるか。** ライブの選び方で使ってよい GPU (`encode-choice.liveDevices`) に入っていて、
+ * 試しのエンコードが通り、最近落ちていないとき。できなければ null
+ */
+function hwOn(
+  codec: LiveCodec,
+  interlaced: boolean,
+  path: string,
+): LiveHw | null {
+  const device = liveDevices(codec).find((d) => d.path === path);
+  if (device === undefined) return null;
+  const found = liveHw(codec, 0, [device]);
+  if (found === null) return null;
+  const hw = interlaced ? found : { ...found, full: false };
+  return liveHwFailed(codec, hw) ? null : hw;
+}
+
+/**
+ * **変換を始められる場所の候補、順に。** ライブと同じ順 (ライブの選び方で使ってよい GPU を `turn` から回した順 → ソフトウェア)。
+ * ソフトウェアは、その端末へそのコーデックと段をソフトウェアで送ってよいときだけ (`softwareFor`)。段を下げた AV1 と H.265 は、
+ * 録画のエンコードを先にしている間 (`queuePressure`) は CPU を候補に入れない
+ */
+function transcodePlaces(
+  codec: LiveCodec,
+  rung: Rung,
+  interlaced: boolean,
+  turn: number,
+  playable: readonly LiveCodec[] | null,
+): { place: string; hw: LiveHw | null }[] {
+  const devices = liveDevices(codec);
+  const out: { place: string; hw: LiveHw | null }[] = [];
+  for (let i = 0; i < devices.length; i++) {
+    const device = devices[(turn + i) % devices.length]!;
+    const hw = hwOn(codec, interlaced, device.path);
+    if (hw !== null) out.push({ place: hw.way.device, hw });
+  }
+  if (
+    softwareFor(codec, rung, interlaced, playable) &&
+    !(newSoftware(codec, rung) && queuePressure())
+  )
+    out.push({ place: CPU, hw: null });
+  return out;
+}
+
+/** 段を下げた変換の残りを見るときのコーデック・段・1080i か (`transcode.transcodeRoom` の `form`) */
+function rungForm(
+  codec: LiveCodec,
+  rung: Rung,
+  interlaced: boolean,
+): { codec: LiveCodec; rung: Rung; interlaced: boolean; use: "transcode" } {
+  return { codec, rung, interlaced, use: "transcode" };
+}
+
+/**
+ * **段を下げた変換をどこでエンコードするかを、残りのある場所から選ぶ** (`rungCodec` の既定)。残りのある GPU、無ければソフトウェアで
+ * 送ってよくて (`transcodePlaces`) CPU に残りがあるか同じセッションがもう動いていれば `"software"`。
+ * どこにも残りが無ければ残りで選ばない (使える最初の GPU)。選び方が替わると、同じ段のセッションを共有できなくなるため
+ * (断るかは `attend` が決める)。順番 (`liveTurn`) は進めない
+ */
+function roomyLiveHw(
+  codec: LiveCodec,
+  interlaced: boolean,
+  rung: Rung,
+  o: {
+    except: readonly Held[];
+    playable: readonly LiveCodec[] | null;
+    shared?: ((codec: LiveCodec) => boolean) | undefined;
+  },
+): RungWay {
+  const form = rungForm(codec, rung, interlaced);
+  const places = transcodePlaces(codec, rung, interlaced, 0, o.playable);
+  const gpus = places.filter((p) => p.hw !== null);
+  const roomy = gpus.find((p) => transcodeRoom(p.place, form, o.except) > 0);
+  if (roomy !== undefined) return roomy.hw;
+  if (
+    (o.shared?.(codec) === true &&
+      softwareFor(codec, rung, interlaced, o.playable)) ||
+    (places.some((p) => p.hw === null) &&
+      transcodeRoom(CPU, form, o.except) > 0)
+  )
+    return "software";
+  return transcodeRoom(CPU, rungForm("h264", rung, interlaced), o.except) > 0
+    ? null
+    : (gpus[0]?.hw ?? null);
+}
+
+/** そのコーデックと段の変換を、あと何本始められるか (場所ごとの残りのいちばん大きいもの。`attend` の `rungPlan`) */
+function transcodeRoomFor(
+  codec: LiveCodec,
+  rung: Rung,
+  interlaced: boolean,
+  except: readonly Held[],
+  playable: readonly LiveCodec[] | null,
+): number {
+  let best = -Infinity;
+  const form = rungForm(codec, rung, interlaced);
+  for (const p of transcodePlaces(codec, rung, interlaced, 0, playable))
+    best = Math.max(best, transcodeRoom(p.place, form, except));
+  return best === -Infinity ? 0 : best;
+}
+
+/**
+ * **変換の枠。** その場の変換・追っかけ・段を下げたライブが取る (`transcode.ts` の `transcode`)。`release` で返す (何度呼んでも 1 回だけ)。
+ * `place`・`hw` は枠を取ったときに選んだ場所で、エンコードするときはそこを先に試す。`move` で、実際に使う場所へ数えた場所を移す
+ * (重さは移した場所とコーデック・段で決め直す。`device-use.Held.move`)
+ */
+export interface Slot {
+  /** 枠を取っているか (段 0 のライブ・共有するセッションは取らない) */
+  readonly held: boolean;
+  readonly place: string | null;
+  /** 数えているもの (枠を取っていなければ null)。抜けたときの残りを出すのに使う (`attend`) */
+  readonly own: Held | null;
+  readonly hw: LiveHw | null;
+  move(hw: LiveHw | null, form: UseForm): void;
+  release(): void;
+  /** 変換に譲る測定が終わるまで。GPU のエンコーダを開く前に待つ */
+  settled: Promise<void>;
+}
+
+/** 枠を取らないもの (段 0 のライブ・共有するセッション) */
+export const NO_SLOT: Slot = {
+  held: false,
+  place: null,
+  hw: null,
+  own: null,
+  move: () => undefined,
+  release: () => undefined,
+  settled: Promise.resolve(),
+};
+
+/** 数えたもの (`transcode.holdUse`) を枠にする */
+function slotOf(held: Held, hw: LiveHw | null): Slot {
+  return {
+    held: true,
+    get place() {
+      return held.place;
+    },
+    hw,
+    own: held,
+    move: (next, form) => held.move(placeOf(next), form),
+    release: () => held.release(),
+    settled: held.settled,
+  };
+}
+
+/**
+ * **変換の枠を 1 つ取る。** ライブと同じ順 (間に合う GPU → ソフトウェア) で、残り (`transcode.transcodeRoom`) のある場所を選んで数える。
+ * どこにも残りが無ければ null (呼ぶ側が断る)。GPU の振り分けの順 (`liveTurn`) を進める。
+ * `playable` は端末が送ってきた再生できるコーデック (送っていなければ null)。ソフトウェアを候補に入れるかに使う (`softwareFor`)
+ */
+export function holdTranscode(
+  codec: LiveCodec,
+  rung: Rung = 0,
+  interlaced = true,
+  playable: readonly LiveCodec[] | null = null,
+  /** 数えないもの (`attend` の先回りしただけのセッション。`idleWarmUses`) */
+  except: readonly Held[] = [],
+): Slot | null {
+  const form = rungForm(codec, rung, interlaced);
+  const pick = transcodePlaces(
+    codec,
+    rung,
+    interlaced,
+    liveTurn++,
+    playable,
+  ).find((p) => transcodeRoom(p.place, form, except) > 0);
+  if (pick === undefined) return null;
+  return slotOf(
+    holdUse(pick.place, "transcode", { codec, rung, interlaced }),
+    pick.hw,
+  );
 }
 
 /** しばらくソフトウェアにしている (`blameLiveHw` で覚えた) 経路か */
@@ -1561,6 +1928,8 @@ class Session {
    * 番組表には載っていない副音声の ES が、PMT にだけあることがある。読むまでは null
    */
   private audioWatch: PmtAudioWatch | null = null;
+  /** いまの PAT と PMT (`tap`。放送のままの経路だけ)。字幕を写す ffmpeg の入力の先頭に置く (`runRaw`) */
+  private psi: PsiHead | null = null;
   /** ffmpeg が入力で 0 に寄せたぶん (秒)。`start:` から読み取る */
   private startPts = Number.NaN;
   /** 最後に時計を配った時刻 (`tellClock`) */
@@ -1636,6 +2005,112 @@ class Session {
   private mmtOnAir: MmtPresentFollowing | null = null;
   /** 最後に番組表と突き合わせた時刻 (`ON_AIR_EVERY`) */
   private followedAt = 0;
+  /**
+   * 追っかけと段を下げたライブが取った変換の枠 (`holdTranscode`)。枠を取ったときに選んだ場所でエンコードし、
+   * 使えなければ選び直して、数えた場所を移す。段 0 のライブは枠を取らない (`NO_SLOT`)
+   */
+  slot: Slot = NO_SLOT;
+
+  /**
+   * **ffmpeg 1 本ぶんの変換を数える。** 枠を取ったセッションは、数えた場所を実際に使う場所 (`hw`) へ移すだけ。
+   * 段 0 のライブはその場所に `live` として数える。ソフトウェアの AV1・H.265 を始めると決めた時点で取った予約 (`reserved`) があれば、
+   * ソフトウェアで始めるあいだ使い回す。映像を変換しないなら数えない (予約も返す)
+   */
+  private convert(
+    hw: LiveHw | null,
+    interlaced: boolean,
+  ): { release: () => void; settled: Promise<void> } | null {
+    if (this.codec === "audio" || this.copied || this.silent) {
+      this.dropReserved();
+      return null;
+    }
+    const form = { codec: this.codec, rung: this.rung, interlaced };
+    if (this.slot.held) {
+      this.slot.move(hw, form);
+      return { release: () => undefined, settled: measureYield() };
+    }
+    if (this.reserved !== null) {
+      if (hw === null) {
+        this.reserved.move(CPU, form);
+        return { release: () => undefined, settled: measureYield() };
+      }
+      this.dropReserved();
+    }
+    const held = holdUse(placeOf(hw), "live", form);
+    this.lives.add(held);
+    return {
+      release: () => {
+        this.lives.delete(held);
+        held.release();
+      },
+      settled: held.settled,
+    };
+  }
+
+  /** 段 0 のライブとして変換を数えている ffmpeg (`convert`) */
+  private readonly lives = new Set<Held>();
+
+  /**
+   * **段 0 のソフトウェアの AV1・H.265 を始めると決めた時点で取った CPU の予約** (`attend`・`liveStream`)。残りを見ることと数えることの
+   * 間に、ほかのリクエストを挟まないため。ffmpeg を作り直しても返さずに使い回し (`convert`)、セッションを止めるときに返す
+   */
+  reserved: Held | null = null;
+
+  /** 予約を返す (`reserved`) */
+  private dropReserved(): void {
+    this.reserved?.release();
+    this.reserved = null;
+  }
+
+  /** このセッションが数えているもの (段 0 のライブの変換と予約、段を下げた枠)。抜けたときの残りを出すのに使う (`attend` の `rungPlan`) */
+  get counted(): Held[] {
+    return [
+      ...this.lives,
+      ...(this.reserved === null ? [] : [this.reserved]),
+      ...(this.slot.own === null ? [] : [this.slot.own]),
+    ];
+  }
+
+  /** このセッションをどこでエンコードするか。枠を取ったセッションは、枠を取ったときに選んだ場所を先に試す */
+  private pickHw(codec: LiveCodec, interlaced: boolean): LiveHw | null {
+    const place = this.slot.place;
+    if (this.slot.held && place !== null) {
+      if (place === CPU) {
+        if (softwareFor(codec, this.rung, interlaced, this.codecPlayable))
+          return null;
+      } else {
+        const hw = hwOn(codec, interlaced, place);
+        if (hw !== null) return hw;
+      }
+    }
+    // 予約したものは GPU に載らないと決めたもの (4K の局と分かって H.264 に選び直したものは GPU も試す)
+    if (this.reserved !== null && codec !== "h264") return null;
+    return pickLiveHw(codec, interlaced);
+  }
+
+  /**
+   * **ソフトウェアで新しく始めてよいか** (段を下げた AV1 と H.265。`newSoftware`)。GPU が失敗したときと、GPU を選べなかったとき
+   * (`Session.runEncode`)。録画のエンコードを先にしている間は始めない。CPU の残りは、自分が枠で数えているぶん (段 1〜3) を除いて見る。
+   * 段 0 の GPU の `live` は ffmpeg が終了したときに返しているので除くものは無い
+   */
+  private softwareRoom(interlaced: boolean): boolean {
+    if (this.codec === "audio" || !newSoftware(this.codec, this.rung))
+      return true;
+    if (this.reserved !== null) return true;
+    if (queuePressure()) return false;
+    return (
+      transcodeRoom(
+        CPU,
+        {
+          codec: this.codec,
+          rung: this.rung,
+          interlaced,
+          use: this.rung === 0 ? "live" : "transcode",
+        },
+        this.slot.own === null ? [] : [this.slot.own],
+      ) > 0
+    );
+  }
   /** 最後に伝えた Hybridcast。**同じものを伝え直さない** */
   private toldApps = "";
   /** 最後に伝えた番組。**同じものを伝え直さない** (`programInfo`) */
@@ -1754,6 +2229,13 @@ class Session {
    * TS で送る 4K の局の放送のままを、HEVC の詰め替えにするかエンコードするかを決めるのに使う
    */
   playable: readonly LiveFormat[] | null = null;
+
+  /**
+   * 始めた端末が送ってきた再生できるコーデック (WebSocket の `playable`、HTTP の `?playable=`)。送っていなければ null。
+   * TS で送る 4K の局と分かったあとの選び直し (`hevcTsCodec`) と、ソフトウェアに切り替えてよいか (`softwareFor`) が読む。
+   * `playable` に入れないのは、あちらは TS で送る 4K の局の放送のまま (`servedFormat`) を替えるのに使うため
+   */
+  codecPlayable: readonly LiveCodec[] | null = null;
 
   /**
    * PMT を読んで、TS に HEVC を入れて送る 4K の局と分かったか。分かったあとの `tuned` に `broadcast` を付ける
@@ -2064,7 +2546,7 @@ class Session {
    * 送る形式を PMT で映像のコーデックを見てから決めるか。ケーブル (`CATV`) の TS の局のライブで、次のどちらかのときだけ。
    *
    * - 放送のまま (`runRaw`)。元の TS のまま送るもの (`keepsTs`) は除く
-   * - 段を下げた H.265 (`runEncode`)。4K の局と分かったら、段を下げるコーデックを選び直す (`liveRungCodec`)
+   * - 段を下げた H.265 と、GPU に載らない AV1・H.265 (`runEncode`)。4K の局と分かったら、4K の局で出せるものに選び直す (`hevcTsCodec`)
    *
    * TS に HEVC を入れて送る 4K の局はケーブルにしか無く、ほかの局は HTTP の応答ヘッダを PMT まで待たせない (`liveServed`)
    *
@@ -2080,7 +2562,10 @@ class Session {
       );
     return (
       ((this.raw && !this.keepsTs) ||
-        (!this.raw && this.codec === "hevc" && this.rung !== 0)) &&
+        (!this.raw &&
+          ((this.codec === "hevc" && this.rung !== 0) ||
+            ((this.codec === "av1" || this.codec === "hevc") &&
+              liveHwAvailable(this.codec, false) === null)))) &&
       this.channelType === "CATV" &&
       this.transport === "ts" &&
       this.program > 0
@@ -2198,20 +2683,28 @@ class Session {
       const pickHw = () =>
         this.codec === "audio" || copiesVideo(this.transport, video, this.codec)
           ? null
-          : pickLiveHw(this.codec, video !== "hevc");
+          : this.pickHw(this.codec, video !== "hevc");
       let hw = pickHw();
       /*
-       * H.265 と段を下げた AV1 はソフトウェアに切り替えられない (`softwareEncodes`)。画面はその形式をやめて次の形式をリクエストし直す
-       * (`player/core.svelte.ts`)。段を下げたときは、同じ段をリクエストし直すと次のコーデックになる (`rungCodec`)
+       * ソフトウェアでエンコードしてはいけないもの (`softwareFor`。4K の局の段を下げた AV1、流せると測っていない H.265 など) は
+       * ソフトウェアに切り替えられない。画面はその形式をやめて次の形式をリクエストし直す (`player/core.svelte.ts`)。
+       * 段を下げたときは、同じ段をリクエストし直すと次のコーデックになる (`rungCodec`)。
+       * 段を下げた AV1 と H.265 は、ソフトウェアで流せても CPU に残りが無い・録画のエンコードを先にしているなら同じく止める (`softwareRoom`)
        */
-      // コーデックは PMT を読んだあとで替わることがある (下の 4K の局の段を下げた H.265) ので、そのつど見る
+      // コーデックと放送の映像は PMT を読んだあとで替わることがある (下の 4K の局) ので、そのつど見る
       const gpuOnly = () =>
-        this.codec !== "audio" && !softwareEncodes(this.codec, this.rung);
+        this.codec !== "audio" &&
+        !softwareFor(
+          this.codec,
+          this.rung,
+          video !== "hevc",
+          this.codecPlayable,
+        );
       const gaveUp = () => (this.codec === "hevc" ? HEVC_GAVE_UP : AV1_GAVE_UP);
       const noGpu = () =>
-        gpuOnly() &&
         hw === null &&
-        !copiesVideo(this.transport, video, this.codec);
+        !copiesVideo(this.transport, video, this.codec) &&
+        (gpuOnly() || !this.softwareRoom(video !== "hevc"));
       // PMT を読むなら、映像のコーデックが分かってから決める (下。TS で送る 4K の局の `hevc` は GPU を使わない)
       if (!peeks && noGpu()) {
         this.died(label, `${this.codec} を GPU でエンコードできない`, gaveUp());
@@ -2234,6 +2727,8 @@ class Session {
           feed ??
           (this.source === undefined ? undefined : chunks(this.source()));
         if (stream === undefined) return;
+        /** 読み出し側のストリーム。PMT を読むと `stream` は読んだぶんを先頭に戻したものに替わるので、閉じるときはこちらを閉じる */
+        const read = stream;
         /*
          * **字幕があるかは起こす前に PMT で見る。** 無い放送に字幕の出力を指定すると、ffmpeg が入力を
          * 探り終えてから失敗して終了し、起こし直すぶん映像が 1.5 秒ほど遅れる。読めなければ今までどおり指定して、
@@ -2241,7 +2736,6 @@ class Session {
          */
         if (!peeked && peeks) {
           peeked = true;
-          const read = stream;
           const head = await peekPmt(
             stream,
             this.program,
@@ -2281,11 +2775,21 @@ class Session {
              * 端末が再生できる形式を送っていなければ (画面の WebSocket・`?playable=` の無い HTTP)、どの端末でも再生できる H.264
              */
             const was = this.codec;
+            /*
+             * 先回りしただけのセッションが残っていれば、GPU の残りに数えない (`idleWarmUses`)。
+             * HTTP のライブも通るが、先回りしたものは `WARM_WAIT` (8 秒) で終わるので、ずれるのはその間だけ
+             */
             this.codec = hevcTsCodec(
               this.codec,
               this.rung,
               this.source === undefined,
-              this.playable,
+              this.codecPlayable,
+              {
+                except: [
+                  ...idleWarmUses(this.serviceId, this),
+                  ...this.counted,
+                ],
+              },
             );
             const lowered = this.codec !== was;
             if (lowered) {
@@ -2329,7 +2833,7 @@ class Session {
                 "開いたあとで録画の映像が HEVC と分かり、段を下げた H.265 を写せない",
                 UHD_RUNG_HEVC,
               );
-            // GPU でしかエンコードできない形式 (H.265・段を下げた AV1) を、GPU で出せない
+            // GPU で出せず、ソフトウェアでも出さない (`noGpu`。ソフトウェアで送ってはいけないか、CPU に残りが無いか、録画のエンコードを先にしている)
             else
               this.died(
                 label,
@@ -2356,30 +2860,65 @@ class Session {
          * (放送からの遅れの表示・実況のコメント)。読めるまでは時計を配らない
          */
         this.startPts = Number.NaN;
-        const side = wanted === null ? null : sideOutput();
-        const proc = Bun.spawn(
-          [
-            config.ffmpeg,
-            ...encodeArgs(
-              this.program,
-              this.audio,
-              this.codec,
-              wanted,
-              hw,
-              this.rung,
-              this.light.half,
-              side?.url,
-              this.transport,
-              video,
-              this.silent,
-            ),
-          ],
-          // 字幕は 4 本目の出力 (stream.sideOutput) へ出させる。**stdio の配列でしか増やせない**
-          {
-            stdio: ["pipe", "pipe", "pipe", ...(side?.stdio ?? [])] as never,
-          },
-        );
+        /*
+         * **映像を変換するなら、エンコーダを測る処理に知らせる** (`measure-signals.ts`)。GPU でエンコードするなら、測っている ffmpeg が
+         * 終わるのを待ってから開く (GPU のセッションを取り合わない。変換する経路は遅れを詰めない方針なので待ってよい)。
+         * 段 0 のライブは、使うデバイスに `live` として 1 本数える (`transcode.ts`)。数えるのは ffmpeg が終わるまで。起こせなかったときはその場で返す。
+         * 追っかけと段を下げたライブは、枠 (`holdTranscode`) を取ったときにもう数えているので、数えた場所を実際に使う場所へ移すだけにする
+         * (2 本に数えない)
+         */
+        const conversion = this.convert(hw, video !== "hevc");
+        if (conversion !== null && hw !== null) {
+          /*
+           * 待つのは `MEASURE_YIELD_WAIT` まで。止めた ffmpeg は殺したのですぐ終わるはずだが、GPU のドライバで固まっても
+           * ライブを開かないままにしない (そのときは測る ffmpeg と並んで開く)
+           */
+          await Promise.race([
+            conversion.settled,
+            Bun.sleep(MEASURE_YIELD_WAIT),
+          ]);
+          // 待っている間に止められた。追っかけは読み出し側のストリームを閉じる (下の PMT を読んだあとと同じ)
+          if (this.stopped) {
+            conversion.release();
+            if (feed === null) void read.return(undefined);
+            return;
+          }
+        }
+        // 字幕の出口は待ったあとで開く (止められて抜けたとき、Windows の名前付きパイプを開いたままにしない)
+        let side: ReturnType<typeof sideOutput> | null = null;
+        const spawnEncode = () =>
+          Bun.spawn(
+            [
+              config.ffmpeg,
+              ...encodeArgs(
+                this.program,
+                this.audio,
+                this.codec,
+                wanted,
+                hw,
+                this.rung,
+                this.light.half,
+                side?.url,
+                this.transport,
+                video,
+                this.silent,
+              ),
+            ],
+            // 字幕は 4 本目の出力 (stream.sideOutput) へ出させる。**stdio の配列でしか増やせない**
+            {
+              stdio: ["pipe", "pipe", "pipe", ...(side?.stdio ?? [])] as never,
+            },
+          );
+        let proc: ReturnType<typeof spawnEncode>;
+        try {
+          side = wanted === null ? null : sideOutput();
+          proc = spawnEncode();
+        } catch (error) {
+          conversion?.release();
+          throw error;
+        }
         this.proc = proc;
+        if (conversion !== null) void proc.exited.finally(conversion.release);
         // 開くまでの内訳は、最初の fMP4 を出した ffmpeg のぶん (起こし直したら測り直す)
         if (this.opening.media === undefined) {
           this.opening.spawned = this.since();
@@ -2459,11 +2998,11 @@ class Session {
           !(wanted !== null && this.noSubtitle)
         ) {
           /*
-           * H.265 と段を下げた AV1 はソフトウェアに切り替えられない (`softwareEncodes`)。覚えて (同時に開ける数を超えただけなら
-           * 覚えない) 止める。画面は次の形式をリクエストし直し、覚えている間は H.265 の指示を H.264 にする (`liveHevc`)。
-           * 段を下げたときは、同じ段をリクエストし直すと次のコーデックになる (`rungCodec`)
+           * ソフトウェアでエンコードしてはいけないもの (`softwareFor`) と、ソフトウェアで流せても CPU に残りが無い段を下げた AV1・H.265
+           * (`softwareRoom`。自分が枠で数えているぶんは除く) はソフトウェアに切り替えない。記録して (同時に開ける数を超えただけなら
+           * 記録しない) 止める。画面は次の形式をリクエストし直す。段を下げたときは、同じ段をリクエストし直すと次のコーデックになる (`rungCodec`)
            */
-          if (gpuOnly()) {
+          if (gpuOnly() || !this.softwareRoom(video !== "hevc")) {
             blameLiveHw(this.codec, hw, this.busy);
             this.died(
               label,
@@ -2803,6 +3342,7 @@ class Session {
       filter === null || scramble === null ? null : mediaPids(filter.streams);
     for (const packet of this.packets.feed(out)) {
       if (media !== null) scramble?.feed(packet, media, receivedAt);
+      this.psi?.feedPacket(packet);
       data?.feedPacket(packet);
       this.clock.feedPacket(packet, receivedAt);
       ait?.feedPacket(packet, found);
@@ -3372,12 +3912,14 @@ class Session {
         this.toldClockAt = 0;
       }
       // 字幕が無い放送。**映像ごと落ちる**ので、字幕なしで再エンコードする (`runEncode`)
-      if (NO_SUBTITLE.test(line)) this.noSubtitle = true;
+      const noSubtitle = NO_SUBTITLE.test(line);
+      if (noSubtitle) this.noSubtitle = true;
       // 局の映像か音声が無い。字幕なしで起こし直しても同じところで失敗する (`runEncode`)
       this.noMedia ??= missingMedia(line);
       // NVENC の同時に開ける数を超えた。GPU からソフトウェアに切り替えても方式は覚えない (`runEncode`・`blameGpu`)
       if (nvencBusy(line)) this.busy = true;
-      if (worthLogging(line)) {
+      // 字幕を指定できなかった行も残す。字幕なしで起動し直した理由 (`runEncode`・`captions`) をログから追えるように
+      if (worthLogging(line) || noSubtitle) {
         console.warn(
           `[live] ${this.channelType}:${this.channel} ffmpeg: ${line.trim()}`,
         );
@@ -3445,6 +3987,14 @@ class Session {
     this.noteWatching();
     this.aborter.abort();
     this.proc?.kill();
+    /*
+     * 段 0 の変換の数えはここで返す (ffmpeg が終わるのを待たない)。待つと、ひとりで観ている段 0 から段を下げるとき、
+     * 抜けた直後に取る枠 (`attend` の `rungPlan`) が古い変換をまだ数えていて断られる。返すのは 1 回だけ (`Held.release`)。
+     * 前は段 0 の変換を枠に数えていなかったので、終わりかけの ffmpeg と次の変換が短い間重なるのは前と同じ
+     */
+    for (const held of this.lives) held.release();
+    this.lives.clear();
+    this.dropReserved();
     this.data?.close();
     // 脇から字幕かデータ放送だけ受け取っている人は、映像が終わったことを知らないので伝えて閉じさせる
     for (const viewer of this.viewers)
@@ -3465,8 +4015,9 @@ class Session {
    * CPU (350〜470%) も消える。**起こすのは字幕を写す ffmpeg だけ** (`rawCaptionArgs`)。
    * 字幕は denpa がデコードして文字の配置にする (エンコードの経路と同じ)。
    *
+   * **字幕の ffmpeg は PAT と PMT を読んでから起こす** (`PsiHead`)。PMT に字幕が無ければ起こさない。
    * **字幕の ffmpeg が失敗しても映像は止めない。** エンコードの経路と違って、映像はそもそも
-   * ffmpeg を通っていない。字幕を持たない放送で失敗したら、覚えておいて (`captionless`)
+   * ffmpeg を通っていない。字幕を見つけられずに失敗したら、覚えておいて (`captionless`)
    * 次からは起こさない
    *
    * **追っかけも同じ** (`source`。録画中のファイルを読む)。違うのは終わり方だけで、読み切ったら `ended` を伝えて閉じる
@@ -3513,9 +4064,20 @@ class Session {
         }
       }
       this.formatKnown();
-      if (!remembered(captionless, this.serviceId)) captioner = this.captions();
       const filter = this.program > 0 ? new ServiceFilter(this.program) : null;
       const streams = new StreamsWatch();
+      /*
+       * **字幕を写す ffmpeg は、PAT と PMT を読んでから起こす** (`PsiHead`)。入力の先頭にその 2 つを置くので、ffmpeg は
+       * ストリームのどこから受け取っても局の字幕を指定できる。PMT に字幕が無ければ起こさない。
+       * 局の番号が分からない (0 以下) なら絞らないので、初めから起こす
+       */
+      this.psi = filter === null ? null : new PsiHead(this.program);
+      /** 字幕を写す ffmpeg をまだ起こしていないか。PMT を読んで決めたら false。番組が替わったら決め直す */
+      let undecided = !remembered(captionless, this.serviceId);
+      if (undecided && this.psi === null) {
+        captioner = this.captions(null);
+        undecided = false;
+      }
       try {
         for await (const chunk of timedInput(input, this.input)) {
           if (this.stopped) break;
@@ -3533,12 +4095,28 @@ class Session {
               `[live] ${this.id}: 番組が替わって音声・字幕の構成が変わったので、字幕を写し直します`,
             );
             captioner?.stop();
+            captioner = null;
             captionless.delete(this.serviceId);
             // 選べる字幕は新しい ffmpeg の見出しから数え直す。前の番組の字幕は残さない
             this.showing.clear();
             this.languages = [];
             for (const viewer of this.viewers) this.tellCaptions(viewer, []);
-            captioner = this.captions();
+            undecided = true;
+          }
+          /*
+           * 並びが変わった PMT は、`tap` が同じ `out` のパケットとして `psi` にも渡し終えている (`ServiceFilter` が通した PMT のパケットが `out` に入る)。
+           * なので決めるのはいつも新しい PMT で
+           */
+          const start = undecided
+            ? (this.psi?.captionStart(this.track) ?? null)
+            : null;
+          if (start !== null) {
+            undecided = false;
+            if (start !== false) captioner = this.captions(start);
+            else
+              console.log(
+                `[live] ${this.id}: PMT に ${this.track + 1} 本目の字幕が無いので、字幕を写す ffmpeg を起動しません`,
+              );
           }
           if (out.length === 0) continue;
           if (this.opening.sent === undefined) {
@@ -3654,7 +4232,7 @@ class Session {
    * 放送そのままの経路の字幕の ffmpeg を起こす (`rawCaptionArgs`)。**字幕のパイプと見出しを汲み続ける。**
    * 選べる字幕と「字幕が無い」もここの見出しから読み取る。**起こし直したら数え直す** (`runRaw`。番組が替わった)
    */
-  private captions(): RawCaptions {
+  private captions(head: Uint8Array | null): RawCaptions {
     this.list = new TrackList(this.program);
     this.noSubtitle = false;
     const { proc, pipe } = spawnCaptioner(this.program, this.track);
@@ -3662,12 +4240,15 @@ class Session {
     void this.watch(proc)
       .then(() => {
         // 起こし直されたあとの古いものは、「字幕が無い」を覚えさせない
-        if (list === this.list && this.noSubtitle)
-          captionless.set(this.serviceId, Date.now());
+        if (list !== this.list || !this.noSubtitle) return;
+        console.warn(
+          `[live] ${this.id}: 字幕を写す ffmpeg が局の字幕を見つけられずに終了したので、この局の字幕は ${FORGET / 60_000} 分写しません (番組が替われば起動し直します。映像は止めません)`,
+        );
+        captionless.set(this.serviceId, Date.now());
       })
       .catch(() => undefined);
     void this.subtitles(pipe).catch(() => undefined);
-    return new RawCaptions(proc, this.program);
+    return new RawCaptions(proc, this.program, head);
   }
 }
 
@@ -3685,18 +4266,25 @@ class RawCaptions {
   /** 字幕を押し出すものを足す (`CaptionFlush`)。書かずに捨てる塊も通して、PES の切れ目を数え続ける */
   private readonly flush: CaptionFlush;
 
+  /**
+   * @param head 最初の塊の前に書く PAT と PMT (`PsiHead`)。ffmpeg が入力を探る間に読めるように、ストリームのどこから渡しても先頭に置く
+   */
   constructor(
     private readonly proc: ReturnType<typeof Bun.spawn>,
     program: number,
+    private head: Uint8Array | null,
   ) {
     this.flush = new CaptionFlush(program);
   }
 
   feed(chunk: Uint8Array): void {
     if (this.dead) return;
-    const data = this.flush.feed(chunk);
+    const flushed = this.flush.feed(chunk);
     if (this.busy) return;
     this.busy = true;
+    const data =
+      this.head === null ? flushed : concatBytes([this.head, flushed]);
+    this.head = null;
     const writer = this.proc.stdin as import("bun").FileSink;
     // **返りは必ず受ける** (捨てた Promise が reject されると bun ごと落ちる。`Session.pump`)
     Promise.resolve()
@@ -3797,12 +4385,18 @@ interface Want {
   playable?: readonly LiveFormat[];
   /** 放送のままを元の TS のまま送るか (`Session.keepsTs`。HTTP の `codec=raw` で `?playable=` が無いもの) */
   keepsTs?: boolean;
+  /** 端末が送ってきた再生できるコーデック (`Session.codecPlayable`)。送ってこなければ null か省く */
+  codecPlayable?: readonly LiveCodec[] | null;
   /** 映像のある局か (`schema.hasVideo`)。false なら `codec` は `audio` (`AUDIO_FORM`)。省けば映像のある局 */
   video?: boolean;
 }
 
 /** エンコードし始めて一覧に載せる。終えるのは見ている人がいなくなったとき。ここでは待たない */
-function begin(want: Want): Session {
+function begin(
+  want: Want,
+  slot: Slot = NO_SLOT,
+  reserved: Held | null = null,
+): Session {
   const session = new Session(
     want.channelType,
     want.channel,
@@ -3821,6 +4415,9 @@ function begin(want: Want): Session {
   );
   session.audios = want.now.audios;
   session.playable = want.playable ?? null;
+  session.codecPlayable = want.codecPlayable ?? null;
+  session.slot = slot;
+  session.reserved = reserved;
   session.video = want.video !== false;
   sessions.set(session.id, session);
   void session.run();
@@ -3847,18 +4444,23 @@ function sharedSession(want: Want): Session | undefined {
 /**
  * 見に行く。既に同じものをエンコードしていれば、そのセッションを共有する。
  *
- * `release` は段を下げたもの (`rung` が 1〜3) のために呼ぶ側が取った枠 (`rungSlot`)。新しくエンコードし始めたら
- * 終えたときに返し、共有したならその場で返す
+ * `slot` は段を下げたもの (`rung` が 1〜3) のために呼ぶ側が取った枠 (`rungSlot`)。新しくエンコードし始めたら
+ * そのセッションが使い (`Session.slot`)、終えたときに返す。共有したならその場で返す。
+ * `reserved` は段 0 のソフトウェアの AV1・H.265 の CPU の予約 (`Session.reserved`)。枠と同じく、共有したならその場で返す
  */
 function watch(
   want: Want,
   viewer: Viewer,
-  release: () => void = () => undefined,
+  slot: Slot = NO_SLOT,
+  reserved: Held | null = null,
 ): Session {
   const shared = sharedSession(want);
-  const session = shared ?? begin(want);
-  if (shared === undefined) session.whenStopped(release);
-  else release();
+  const session = shared ?? begin(want, slot, reserved);
+  if (shared === undefined) session.whenStopped(() => slot.release());
+  else {
+    slot.release();
+    reserved?.release();
+  }
   session.add(viewer);
   return session;
 }
@@ -3904,14 +4506,46 @@ export function liveStream(
   const want = httpWant(serviceId, codec, audio, rung, playable !== null);
   if (want === null) return null;
   if (playable !== null) want.playable = playable;
-  const release = rungSlot(
-    want.codec === "audio" ? 0 : want.rung,
-    sharedSession(want) !== undefined,
+  const codecs =
+    playable === null
+      ? null
+      : playable.filter((format): format is LiveCodec => format !== "raw");
+  want.codecPlayable = codecs;
+  const lowered = want.codec === "audio" ? 0 : want.rung;
+  const interlaced = want.now.transport !== "tlv";
+  /*
+   * **段 0 の AV1・H.265 は、出せるか・CPU の残りがあるかを見て決める** (`liveCodec`。WebSocket の `attend` と同じ)。
+   * リクエストされた形式の目印で共有を探したあとで決め、替えたら替えた目印でもう一度探す。替えたことは `X-Denpa-Codec` で伝わる
+   * (`liveServed`)。4K の局の `hevc` は詰め替えなので決めない
+   */
+  let reserve = false;
+  if (
+    lowered === 0 &&
+    !want.raw &&
+    (want.codec === "av1" || want.codec === "hevc") &&
+    !(want.now.transport === "tlv" && want.codec === "hevc")
+  ) {
+    const decided = liveCodec({
+      codec: want.codec,
+      interlaced,
+      playable: codecs,
+      room: { use: "live", except: [] },
+      shared: () => sharedSession(want) !== undefined,
+    });
+    want.codec = decided.codec;
+    reserve = decided.software && sharedSession(want) === undefined;
+  }
+  const release = rungSlot(lowered, sharedSession(want) !== undefined, () =>
+    holdTranscode(want.codec as LiveCodec, lowered, interlaced, codecs),
   );
   if (release === null) return "busy";
+  // 段 0 のソフトウェアの AV1・H.265 は、決めたその場で CPU に予約を取る (`Session.reserved`)
+  const reserved = reserve
+    ? holdUse(CPU, "live", { codec: want.codec, rung: 0, interlaced })
+    : null;
   const opened: { session?: Session } = {};
   const stream = sessionStream((viewer) => {
-    opened.session = watch(want, viewer, release);
+    opened.session = watch(want, viewer, release, reserved);
     return opened.session;
   });
   if (opened.session !== undefined) httpSessions.set(stream, opened.session);
@@ -3933,6 +4567,22 @@ export async function liveServed(
   if (session === undefined) return null;
   await session.decided;
   return { codec: session.codec, raw: session.raw };
+}
+
+/**
+ * **HTTP のライブで、その局・コーデック・音声・段のセッションがもう動いているか** (`viewing.askedFormat` の `shared`)。
+ * 段を下げるコーデックを選ぶとき、共有すれば何も使わないので、残りが無くても選べる (`rungCodec`)。
+ * `stated` は端末が `?playable=` を送ってきたか (`httpWant`。目印を `liveStream` と同じにする)
+ */
+export function liveShared(
+  serviceId: number,
+  codec: LiveCodec,
+  audio: string | undefined,
+  rung: Rung,
+  stated: boolean,
+): boolean {
+  const want = httpWant(serviceId, codec, audio, rung, stated);
+  return want !== null && sharedSession(want) !== undefined;
 }
 
 /**
@@ -3989,6 +4639,7 @@ function httpWant(
  *   (位置の当て方は `chasePlan` のバイト比例)。録り終えて末尾まで読んだら閉じる
  * - `h264` / `av1` (段を下げたときは `hevc` も) … 画面の追っかけ (`openChase`) と同じ再エンコードを、WebSocket ではなく
  *   HTTP の fMP4 で流す。読み切ったら (`ended`) 閉じる
+ * - `audio` … 音声だけの fMP4 (`?audio=only`。画面の追っかけの `codec: "audio"` と同じ)。変換の枠を使わない
  *
  * シークは `at` を変えてリクエストし直す (画面の追っかけと同じく、位置ごとに立て直す)。
  * `audio` はエンコードする音声 (`AudioTrack.id`)。無いもの・省けば主音声で、放送そのままでは効かない。
@@ -4000,11 +4651,16 @@ function httpWant(
  */
 export function chaseStream(
   recordingId: number,
-  codec: LiveCodec | "raw",
+  codec: LiveCodec | "raw" | "audio",
   at: number,
   audio?: string,
   rung: Rung = 0,
-): ReadableStream<Uint8Array> | null | "busy" {
+  /** 端末が送ってきた再生できるコーデック (`?playable=`)。送ってこなければ null */
+  playable: readonly LiveCodec[] | null = null,
+):
+  | { stream: ReadableStream<Uint8Array>; codec: LiveCodec | "raw" | "audio" }
+  | null
+  | "busy" {
   const source = chaseSource(recordingId);
   if (source === undefined || source.size === 0) return null;
   if (codec === "raw") {
@@ -4015,42 +4671,70 @@ export function chaseStream(
       recordedTransport(path) === "tlv"
         ? tlvStart(path, plan.offset)
         : plan.offset;
-    return followFile(path, offset, plan.paceBytesPerSec, () =>
-      recordingDone(rec.id),
-    );
+    return {
+      stream: followFile(path, offset, plan.paceBytesPerSec, () =>
+        recordingDone(rec.id),
+      ),
+      codec,
+    };
   }
-  // 4K の局の録画の H.265 は放送の HEVC を写す (`chaseForm`)。エンコードしないので枠を使わない。映像の無い録画は音声だけで、これも使わない
+  // 4K の局の録画の H.265 は放送の HEVC を写す (`chaseForm`)。エンコードしないので枠を使わない。音声だけと映像の無い録画も使わない
   const program = aribServiceId(source.rec.service_id);
-  const { copy } = chaseForm(
-    { codec, raw: false, rung, playable: [codec] },
-    recordedTransport(source.path),
-    recordedBroadcast(source.path, program),
+  const broadcast = recordedBroadcast(source.path, program);
+  const transport = recordedTransport(source.path);
+  // 音声だけは映像のコーデックを選ばないので、再生できるコーデックを渡さない
+  const stated: readonly LiveCodec[] | null = codec === "audio" ? [] : playable;
+  const form = chaseForm(
+    { codec, raw: false, rung, playable: stated },
+    transport,
+    broadcast,
   );
+  const video = recordedMedia(source.path, program).video;
+  /*
+   * 段 0 の AV1 は、出せるか・CPU の残りがあるかを見て決める (`liveCodec`。WebSocket の追っかけと同じ)。
+   * 追っかけは変換の枠で数えるので、変換の下限込みの残りで見る。残りが無ければ断らずに H.264
+   */
+  const served: LiveCodec | "audio" =
+    codec !== "audio" &&
+    video &&
+    !form.copy &&
+    form.rung === 0 &&
+    form.codec === "av1"
+      ? liveCodec({
+          codec: "av1",
+          interlaced: broadcast === "mpeg2" && transport === "ts",
+          playable,
+          room: { use: "transcode", except: [] },
+        }).codec
+      : codec;
   const release =
-    copy || !recordedMedia(source.path, program).video
-      ? () => undefined
-      : holdTranscode();
+    served === "audio" || form.copy || !video
+      ? NO_SLOT
+      : holdTranscode(served, rung, broadcast !== "hevc", playable);
   if (release === null) return "busy";
-  return sessionStream((viewer, hold) =>
-    openChase(
-      {
-        type: "chase",
-        recordingId,
-        at,
-        audio,
-        codec,
-        caption: 0,
-        language: undefined,
-        // 元の TS は上で直に流す (このストリームでは字幕を運ばない)
-        raw: false,
-        rung,
-        playable: [codec],
-      },
-      viewer,
-      hold,
-      release,
+  return {
+    stream: sessionStream((viewer, hold) =>
+      openChase(
+        {
+          type: "chase",
+          recordingId,
+          at,
+          audio,
+          codec: served,
+          caption: 0,
+          language: undefined,
+          // 元の TS は上で直に流す (このストリームでは字幕を運ばない)
+          raw: false,
+          rung,
+          playable: stated,
+        },
+        viewer,
+        hold,
+        release,
+      ),
     ),
-  );
+    codec: served,
+  };
 }
 
 /**
@@ -4145,12 +4829,21 @@ function sideSession(
       ? found
       : undefined;
   };
+  /*
+   * AV1・H.265 の目印で見つからなければ、同じ局・音声・段の H.264 も探す。CPU に残りが無いなどで映像を H.264 に替えたもの
+   * (`liveCodec`) は H.264 の目印で動いている
+   */
+  const downgraded = (): Session | undefined =>
+    want === null || (form !== "av1" && form !== "hevc")
+      ? undefined
+      : sharedSession({ ...want, codec: "h264" });
   const session =
     want === null
       ? undefined
       : (sharedSession(want) ??
         sharedSession({ ...want, keepsTs: false }) ??
-        switched());
+        switched() ??
+        downgraded());
   return session?.alive === true ? session : undefined;
 }
 
@@ -4435,6 +5128,29 @@ const WARM_WAIT = 8_000;
 const warmed = new Set<Session>();
 
 /**
+ * **その局を先回りしただけで、まだ誰も観ていないセッション** (`warm`)。脇から字幕かデータ放送だけ受け取っている人は数えない
+ * (`Session.empty`)。先回りしていない普通のセッションは、映像を観る人が抜けても含めない
+ */
+function idleWarm(serviceId: number): Session[] {
+  return [...warmed].filter(
+    (session) =>
+      session.serviceId === serviceId && session.alive && session.empty,
+  );
+}
+
+/**
+ * **先回りしただけのセッションが数えている変換** (`Session.counted`)。段を下げた変換の枠を数えるときに除く (`attend`・
+ * `Session.runEncode`)。先回りしたものは画面へ送っておらず、画面のリクエストがチューナーを使えた時点で終える (`dropWarm`) ので、
+ * 枠を使っているものとして数えると、変換の枠が小さい機械では開いた直後に段を下げられず、GPU も埋まって見えて
+ * ソフトウェアの H.264 を選ぶ。終えるまで、長くても誰も来ないときに終える `WARM_WAIT` (8 秒) までは ffmpeg が重なる
+ */
+function idleWarmUses(serviceId: number, besides?: Session): Held[] {
+  return idleWarm(serviceId)
+    .filter((session) => session !== besides)
+    .flatMap((session) => session.counted);
+}
+
+/**
  * **画面が先回りと違う形式をリクエストしたら、先回りしたセッションを終える。**
  *
  * 先回りの形式はサーバの推定 (`viewing.warmFormat`) で、画面が決めた形式と食い違うことがある (MPEG-2 をデコードできない
@@ -4447,10 +5163,7 @@ const warmed = new Set<Session>();
  * @param by 画面がリクエストしたセッション。先回りしたものに入ったのなら、それは誰かが観ているので終えない
  */
 function dropWarm(serviceId: number, by: Session): void {
-  const idle = [...warmed].filter(
-    (session) =>
-      session !== by && session.serviceId === serviceId && session.empty,
-  );
+  const idle = idleWarm(serviceId).filter((session) => session !== by);
   if (idle.length === 0) return;
   by.whenTuned(() => {
     for (const session of idle) if (session.empty) session.stop();
@@ -4458,25 +5171,133 @@ function dropWarm(serviceId: number, by: Session): void {
 }
 
 /**
+ * **リクエストされたコーデックを H.264 に替えた理由** (`liveCodec`)。`unable` はサーバがそのコーデックを実時間でエンコードできない
+ * (GPU に載らず、ソフトウェアで流せると測っていない)、`cpu` は CPU かメモリに残りが無い、`record` は録画のエンコードを先にする
+ * (`encode-choice.queuePressure`)。端末に合わせて替えたとき (`playable` が分からない・AV1 を再生できる端末が H.265 を求めた) は理由を付けない
+ */
+interface Downgrade {
+  from: LiveCodec;
+  why: "unable" | "cpu" | "record";
+}
+
+/** H.264 に替えたときの断り書き (`attend`・`openChase`)。段 0 だけ出す */
+export function downgradeNote(downgrade: Downgrade): string {
+  switch (downgrade.why) {
+    case "unable":
+      return `サーバでは ${CODEC_LABEL[downgrade.from]} を実時間でエンコードできないため、H.264 に切り替えました`;
+    case "cpu":
+      return "サーバの CPU に空きが無いため、H.264 に切り替えました";
+    case "record":
+      return "録画のエンコードを先にするため、H.264 に切り替えました";
+  }
+}
+
+/** `liveCodec` が決めたもの */
+interface CodecDecision {
+  codec: LiveCodec;
+  /** H.264 に替えたときの理由。替えていないか、端末に合わせて替えたなら null */
+  downgraded: Downgrade | null;
+  /**
+   * CPU の残りを見て、ソフトウェアの AV1・H.265 を新しく始めると決めたか。段 0 のライブは、共有するセッションが無ければ
+   * その場で予約を取る (`Session.reserved`)
+   */
+  software: boolean;
+}
+
+/**
+ * **リクエストされた段 0 のコーデックを、出せるものに決める** (WebSocket のライブ `attend`、HTTP のライブ `liveStream`、
+ * 追っかけ `openChase`・`chaseStream`、先回り `warm` が通る 1 つの決まり)。MPEG-2 の局 (と録画) の段 0 だけを決める。
+ * 4K の局と段を下げたものは呼ぶ側が別に決める (`liveForm`・`rungCodec`)。
+ *
+ * - H.264 と、GPU に載るものはそのまま
+ * - 同じものがもう動いていれば (`shared`)、替えずに入る (何も新しく始めない)。ただしソフトウェアの H.265 は、
+ *   この端末へ送ってよいとき (`softwareFor`) だけ
+ * - 端末が H.264 を再生できない AV1 は替えない (今までどおり、残りを見ずにソフトウェアの SVT-AV1)
+ * - ソフトウェアで流せない (`softwareFits` が偽。4K の局はいつも偽) なら H.264 (`unable`)
+ * - 端末に送ってよくない (`softwareFor` が偽。`playable` が分からないか AV1 を再生できる端末の H.265) なら H.264 (理由なし)
+ * - `room` を渡したら、新しく始める残りも見る。録画のエンコードを先にしている (`record`) か、CPU とメモリの残りが重さに足りない (`cpu`)
+ *   なら H.264。追っかけ (`transcode`) は変換の下限込みの残りで見る (`encode-room.transcodeRoom`)
+ *
+ * 決めるだけで、何も数えない (予約は呼ぶ側が共有を探したあとで取る)。`gpu` はテストで差し替えるときだけ渡す
+ */
+export function liveCodec(o: {
+  codec: LiveCodec;
+  interlaced: boolean;
+  playable: readonly LiveCodec[] | null;
+  room: { use: "live" | "transcode"; except: readonly Held[] } | null;
+  shared?: (codec: LiveCodec) => boolean;
+  gpu?: (codec: LiveCodec) => boolean;
+}): CodecDecision {
+  const keep: CodecDecision = {
+    codec: o.codec,
+    downgraded: null,
+    software: false,
+  };
+  if (o.codec === "h264") return keep;
+  const gpu =
+    o.gpu ?? ((codec) => liveHwAvailable(codec, o.interlaced) !== null);
+  if (gpu(o.codec)) return keep;
+  const allowed = softwareFor(o.codec, 0, o.interlaced, o.playable);
+  if (o.shared?.(o.codec) === true && (o.codec !== "hevc" || allowed))
+    return keep;
+  if (o.codec === "av1" && o.playable !== null && !o.playable.includes("h264"))
+    return keep;
+  const h264 = (why: Downgrade["why"] | null): CodecDecision => ({
+    codec: "h264",
+    downgraded: why === null ? null : { from: o.codec, why },
+    software: false,
+  });
+  if (!softwareFits(o.codec, 0, o.interlaced)) return h264("unable");
+  if (!allowed) return h264(null);
+  if (o.room === null) return { ...keep, software: true };
+  if (queuePressure()) return h264("record");
+  const room = transcodeRoom(
+    CPU,
+    { codec: o.codec, rung: 0, interlaced: o.interlaced, use: o.room.use },
+    o.room.except,
+  );
+  return room > 0 ? { ...keep, software: true } : h264("cpu");
+}
+
+/**
  * **リクエストされた形式を、局の放送のコーデックに合わせて決め直す** (選局の `attend`・先回りの `warm`)。
  *
  * - 4K の局 (`broadcast` が `hevc`。TLV と、TS で送る局) の放送のまま (`raw`) は、放送の HEVC の詰め替え (`hevc`)。
  *   画面に送る放送のままはこれだけ。1 局に絞った TLV (`raw`) は HTTP の `codec=raw` だけが流す (TS で送る 4K の局の HTTP の `raw` も詰め替え。`servedFormat`)。
- *   4K の局の `hevc` は詰め替えなので GPU は要らない
- * - MPEG-2 の局の `hevc` は GPU でエンコードする。出せなければ H.264 にする (`liveHevc`。`downgraded`)
+ *   4K の局の `hevc` は詰め替えなので GPU は要らない。4K の局の AV1 は GPU に載らなければ H.264 (ソフトウェアの AV1 を 4K の局で使わない。
+ *   ただし H.264 を再生できない端末には今までどおり)
+ * - MPEG-2 の局の AV1・H.265 は、出せるか (`liveCodec`。残りは `room` を渡したときだけ見る) で決める。出せなければ H.264 にする (`downgraded`)
  */
 export function liveForm<C extends StreamCodec>(
   broadcast: BroadcastCodec,
   codec: C,
   raw: boolean,
-  hevc: () => boolean = liveHevc,
-): { codec: C | "h264" | "hevc"; raw: boolean; downgraded: boolean } {
-  if (broadcast === "hevc")
-    return raw
-      ? { codec: "hevc", raw: false, downgraded: false }
-      : { codec, raw: false, downgraded: false };
-  const downgraded = codec === "hevc" && !raw && !hevc();
-  return { codec: downgraded ? "h264" : codec, raw, downgraded };
+  o: {
+    playable: readonly LiveCodec[] | null;
+    room?: { use: "live" | "transcode"; except: readonly Held[] } | null;
+    shared?: (codec: LiveCodec) => boolean;
+    gpu?: (codec: LiveCodec) => boolean;
+  } = { playable: null },
+): {
+  codec: C | LiveCodec;
+  raw: boolean;
+  downgraded: Downgrade | null;
+  software: boolean;
+} {
+  const plain = { codec, raw, downgraded: null, software: false };
+  if (broadcast === "hevc" && raw)
+    return { codec: "hevc", raw: false, downgraded: null, software: false };
+  if (raw || (codec !== "av1" && codec !== "hevc")) return plain;
+  if (broadcast === "hevc" && codec === "hevc") return { ...plain, raw: false };
+  const decided = liveCodec({
+    codec,
+    interlaced: broadcast !== "hevc",
+    playable: o.playable,
+    room: o.room ?? null,
+    ...(o.shared === undefined ? {} : { shared: o.shared }),
+    ...(o.gpu === undefined ? {} : { gpu: o.gpu }),
+  });
+  return { ...decided, raw: false };
 }
 
 /**
@@ -4488,7 +5309,8 @@ export function liveForm<C extends StreamCodec>(
 export const AUDIO_FORM = {
   codec: "audio",
   raw: false,
-  downgraded: false,
+  downgraded: null,
+  software: false,
 } as const;
 
 /**
@@ -4500,14 +5322,18 @@ export const AUDIO_FORM = {
  *   `raw` で来るのは画面の WebSocket だけ (HTTP の `codec=raw` は元の録画を直に流す)
  * - 4K の局の録画の段を下げた `hevc` は、H.265 にエンコードしないので `playable` から選び直す (`liveRungCodec`)。
  *   HTTP は呼ぶ側が 4K の局の決め方で選んである (`viewing.askedFormat`)
+ * - 音声だけ (`audio`) は、どの録画でも音声だけの fMP4 (変換の枠を使わない)
  */
 export function chaseForm(
   asked: Pick<ChaseAsked, "codec" | "raw" | "rung" | "playable">,
   transport: Transport,
   broadcast: BroadcastCodec,
-  /** GPU で出せるかの引き方 (`rungCodec`)。テストで差し替えるときだけ渡す */
-  pick?: Parameters<typeof rungCodec>[2],
+  /** どこでエンコードできるかの引き方 (`rungCodec`)。テストで差し替えるときだけ渡す */
+  pick?: RungChoice["pick"],
 ): { codec: StreamCodec; raw: boolean; rung: Rung; copy: boolean } {
+  // 音声だけは、どの録画でも映像を扱わない (ライブの音声だけと同じ `encodeArgs`)。段は音声のビットレートにだけ効く
+  if (asked.codec === "audio")
+    return { codec: "audio", raw: false, rung: asked.rung, copy: false };
   const lowered = asked.rung !== 0 && !asked.raw;
   if (broadcast === "mpeg2" && transport === "ts")
     return {
@@ -4521,7 +5347,11 @@ export function chaseForm(
   return {
     codec:
       asked.codec === "hevc"
-        ? liveRungCodec(asked.playable, "hevc", pick)
+        ? liveRungCodec(playableOr(asked.playable, asked.codec), "hevc", {
+            rung: asked.rung,
+            stated: asked.playable,
+            ...(pick === undefined ? {} : { pick }),
+          })
         : asked.codec,
     raw: false,
     rung: asked.rung,
@@ -4563,14 +5393,20 @@ export function warm(
 ): void {
   if (channelType === "" || channel === "" || !Number.isFinite(serviceId))
     return;
-  // H.265 を出せなければ、選局の指示と同じく H.264 で温める。4K の局の放送のままは詰め替え (`liveForm`)
+  /*
+   * 選局の指示と同じ決まり (`liveForm`) で温める。4K の局の放送のままは詰め替え。**ソフトウェアの AV1・H.265 になるときは
+   * いつも H.264** で温める。CPU を予約して、ほかの端末のリクエストを H.264 に落とさないため
+   */
   const row = serviceOf(serviceId);
   const transport = row?.transport ?? "ts";
   // 映像の無い局は、選局の指示と同じく音声だけで温める (`AUDIO_FORM`)
   const video = row === undefined || hasVideo(row.service_type);
-  const form = video
+  const decided = video
     ? liveForm(broadcastCodec(transport), codec, raw)
     : AUDIO_FORM;
+  const form = decided.software
+    ? { ...decided, codec: "h264" as const }
+    : decided;
   raw = form.raw;
   /*
    * **誰かがもうこの局を観ていれば温めない。** 画面は番組が切り替わるたびに読み直す
@@ -4640,8 +5476,8 @@ type Asked =
       tuner: string | null;
       /** 回線に合わせて下げた段 (`#lib/rungs.ts`)。読めなければ 0 */
       rung: Rung;
-      /** 端末が再生できるコーデック (`parsePlayable`)。段を下げるときのコーデックを選ぶ (`rungCodec`) */
-      playable: LiveCodec[];
+      /** 端末が再生できるコーデック (`parsePlayable`)。送ってこなければ null。段 0 と段を下げるときのコーデックを選ぶ (`liveCodec`・`rungCodec`) */
+      playable: readonly LiveCodec[] | null;
       /**
        * 画面が前の答え (`tuned` の `broadcast`) で受け取った放送のコーデック (`Tuned.broadcast`)。TS で送る 4K の局と分かっていれば `hevc` で、
        * 「放送のまま」を選局の前から HEVC の詰め替えとして受ける (`liveForm`)。確かめるのは PMT を読んでから
@@ -4656,15 +5492,16 @@ type ChaseAsked = {
   recordingId: number;
   at: number;
   audio: string | undefined;
-  codec: LiveCodec;
+  /** `audio` は音声だけ (回線に合わせて下げる最後の手。選局の `codec` と同じ) */
+  codec: StreamCodec;
   caption: number;
   language: number | undefined;
   /** 元の TS をリクエストされたか (`codec` は効かない) */
   raw: boolean;
   /** 回線に合わせて下げた段 (`#lib/rungs.ts`)。読めなければ 0。`raw` では効かない */
   rung: Rung;
-  /** 端末が再生できるコーデック (`parsePlayable`)。段を下げるときのコーデックを選ぶ (`rungCodec`) */
-  playable: LiveCodec[];
+  /** 端末が再生できるコーデック (`parsePlayable`)。送ってこなければ null。段 0 と段を下げるときのコーデックを選ぶ (`liveCodec`・`rungCodec`) */
+  playable: readonly LiveCodec[] | null;
 };
 
 /**
@@ -4700,19 +5537,20 @@ export function parseCommand(message: Record<string, unknown>): Asked | null {
       const at = Number(message["at"]);
       /*
        * 追っかけは段 0 では H.265 にエンコードしない (`#lib/live.ts` の `LiveCodec`)。段を下げるときは `playable` から選ぶ。
-       * 4K の局の録画の H.265 は放送の HEVC の詰め替えなので通す (MPEG-2 の局の録画では `chaseForm` が H.264 に読み替える)
+       * 4K の局の録画の H.265 は放送の HEVC の詰め替えなので通す (MPEG-2 の局の録画では `chaseForm` が H.264 に読み替える)。
+       * 音声だけは選局と同じに受ける
        */
       return {
         type: "chase",
         recordingId: Number(message["recordingId"]),
         at: Number.isFinite(at) ? Math.max(0, at) : 0,
         audio,
-        codec,
+        codec: asked === "audio" ? "audio" : codec,
         caption,
         language,
         raw: message["raw"] === true,
         rung,
-        playable: parsePlayable(message["playable"], codec),
+        playable: parsePlayable(message["playable"]),
       };
     }
     case "tune": {
@@ -4726,7 +5564,6 @@ export function parseCommand(message: Record<string, unknown>): Asked | null {
         channel,
         serviceId: Number(message["serviceId"]),
         audio,
-        // 音声だけは選局のときだけ受ける (追っかけには無い)
         codec: asked === "audio" ? "audio" : codec,
         caption,
         language,
@@ -4736,7 +5573,7 @@ export function parseCommand(message: Record<string, unknown>): Asked | null {
             ? message["tuner"]
             : null,
         rung,
-        playable: parsePlayable(message["playable"], codec),
+        playable: parsePlayable(message["playable"]),
         // 画面が前の答えで受け取った放送のコーデック (`Tuned.broadcast`)。ほかの値は MPEG-2
         broadcast: message["broadcast"] === "hevc" ? "hevc" : "mpeg2",
       };
@@ -4799,16 +5636,9 @@ export function attend(connection: Connection): void {
       viewer.ready = false;
       // 止める指示を受けていたのは前の位置のぶん。新しい位置は送り始める (画面も止めた印を戻している)
       viewer.held = false;
-      // 段を下げるなら、コーデックはサーバが選ぶ (`rungCodec`。答えの `tuned` で知らせる)
+      // 段を下げるなら、コーデックはサーバが録画の放送のコーデックに合わせて選ぶ (`openChase`。答えの `tuned` で知らせる)。音声だけは段で音声のビットレートだけを下げる
       const lowered = asked.rung !== 0 && !asked.raw;
-      current = openChase(
-        {
-          ...asked,
-          codec: lowered ? rungCodec(asked.playable, true) : asked.codec,
-          rung: lowered ? asked.rung : 0,
-        },
-        viewer,
-      );
+      current = openChase({ ...asked, rung: lowered ? asked.rung : 0 }, viewer);
       return;
     }
     const { channelType, channel, serviceId, audio, caption, tuner } = asked;
@@ -4833,32 +5663,72 @@ export function attend(connection: Connection): void {
     const broadcast: BroadcastCodec =
       transport === "tlv" || asked.broadcast === "hevc" ? "hevc" : "mpeg2";
     /*
-     * **H.265 を出せなければ H.264 にする** (`liveHevc`。GPU が無い・印を外した・最近落ちた)。画面は答え (`tuned`) の
-     * コーデックで受け取るので、そのまま観られる。替えたことは断り書きで伝える。
+     * **AV1・H.265 を出せなければ H.264 にする** (`liveForm`。GPU に載らず、ソフトウェアで流せると測っていない・「使わない」を選んだ・
+     * 最近落ちた・端末に合わせて替えた)。画面は答え (`tuned`) のコーデックで受け取るので、そのまま観られる。替えたことは断り書きで伝える。
+     * ここでは CPU の残りを見ない。残りは段 0 で始めると決める所 (`decideStart`) だけで見る。
      * 4K の局の放送のままは、放送の HEVC の詰め替え (`liveForm`)
      */
     // 映像の無い局は、どの形式をリクエストされても音声だけ (`AUDIO_FORM`)。段も下げない
     const video = row === undefined || hasVideo(row.service_type);
     const form = video
-      ? liveForm(broadcast, asked.codec, asked.raw)
+      ? liveForm(broadcast, asked.codec, asked.raw, {
+          playable: asked.playable,
+        })
       : AUDIO_FORM;
-    const { downgraded, raw } = form;
+    const { raw } = form;
+    let downgrade = form.downgraded;
     const plain = form.codec;
     /*
      * 段を下げるなら、コーデックはサーバが選ぶ (`rungCodec`)。放送そのままでは下げない。
      * 音声だけは段で音声のビットレートだけを下げる (`audioArgs`)。映像をエンコードしないので枠は使わない
      */
     let rung: Rung = raw || !video ? 0 : asked.rung;
-    let codec: StreamCodec =
-      rung === 0 || plain === "audio"
-        ? plain
-        : liveRungCodec(asked.playable, broadcast);
-
+    /*
+     * 先回りしただけのセッションが数えている変換は、段を下げた変換の枠に数えない (`idleWarmUses`)。開いた直後に段を下げても
+     * 断られず、GPU も埋まって見えない。いま観ているセッションが先回りしたものなら、観ている人がいるので含めない
+     */
+    const idle = rung === 0 ? [] : idleWarmUses(serviceId);
+    // 4K の局の段を下げたものは H.265 にしないので、詰め替えの音声を選ぶのは段 0 の `hevc` だけ
     const now = nowPlaying(
       serviceId,
       audio,
-      transport === "tlv" && codec === "hevc",
+      transport === "tlv" && plain === "hevc",
     );
+    /** そのコーデックと段の目印で、同じものがもう動いているか (`rungCodec`・`liveCodec` の `shared`) */
+    const sharing = (codec: LiveCodec, rung: Rung) =>
+      sharedSession({
+        channelType,
+        channel,
+        serviceId,
+        now,
+        codec,
+        track: caption,
+        raw,
+        pin: tuner,
+        rung,
+        video,
+      }) !== undefined;
+    /** いま観ていて、このリクエストのあとで止めるもの (ひとりで観ている今のセッション) が数えているもの */
+    const leaving = (): Held[] =>
+      current !== null && current.alive && current.alone(viewer)
+        ? current.counted
+        : [];
+    let codec: StreamCodec =
+      rung === 0 || plain === "audio"
+        ? plain
+        : liveRungCodec(
+            playableOr(
+              asked.playable,
+              asked.codec === "audio" ? "h264" : asked.codec,
+            ),
+            broadcast,
+            {
+              rung,
+              stated: asked.playable,
+              except: idle,
+              shared: (c) => sharing(c, asked.rung),
+            },
+          );
 
     /*
      * **同じものをエンコードしているなら、再エンコードしない。**
@@ -4878,10 +5748,41 @@ export function attend(connection: Connection): void {
       (raw ||
         (current.audio.id === now.audio.id &&
           (form === undefined ||
-            (current.asked.codec === form.codec &&
+            ((current.asked.codec === form.codec ||
+              current.codec === form.codec) &&
               current.rung === form.rung)))) &&
       current.track === caption;
     let same = sameAs({ codec, rung });
+
+    /*
+     * **段 0 でソフトウェアの AV1・H.265 を始めるなら、CPU の残りを見て決める** (`liveCodec`)。段 0 のリクエストと、段を下げられずに
+     * 段 0 で開くときの 2 か所だけ。いま観ているのと同じなら見ない (止めずにそのまま入る)。残りは、このリクエストのあとで止めるもの
+     * (ひとりで観ている今のセッションと、先回りしただけのセッション) を除いて見る。決めるだけで何も数えず、予約は共有を探したあとで取る
+     */
+    let reserve = false;
+    const decideStart = (): void => {
+      if (
+        !form.software ||
+        (plain !== "av1" && plain !== "hevc") ||
+        sameAs({ codec: plain, rung: 0 })
+      )
+        return;
+      const decided = liveCodec({
+        codec: plain,
+        interlaced: true,
+        playable: asked.playable,
+        room: {
+          use: "live",
+          except: [...leaving(), ...idleWarmUses(serviceId)],
+        },
+        shared: (c) => sharing(c, 0),
+      });
+      codec = decided.codec;
+      downgrade = decided.downgraded;
+      reserve = decided.software;
+      same = sameAs({ codec, rung });
+    };
+    if (rung === 0) decideStart();
 
     /*
      * **段を下げた新しいエンコードには、その場で変換する本数の枠を 1 つ使う** (`rungSlot`)。同じ段をもう誰かが観ていれば
@@ -4900,26 +5801,49 @@ export function attend(connection: Connection): void {
       pin: tuner,
       rung,
       video,
+      codecPlayable: asked.playable,
     });
-    let release: (() => void) | null = () => undefined;
+    let release: Slot | null = NO_SLOT;
     let refused = false;
     if (rung !== 0 && !same && codec !== "audio") {
       const shared = () => sharedSession(want()) !== undefined;
+      const lowered = codec;
+      const interlaced = broadcast !== "hevc";
       const plan = rungPlan({
         shared: shared(),
-        room: transcodeRoom(),
-        // 音声だけ (`codec: "audio"`) は段を下げても枠を使わないので、抜けても空かない
-        leaving:
+        // 選べる場所 (GPU・ソフトウェア) ごとの残りのいちばん大きいもの
+        room: transcodeRoomFor(lowered, rung, interlaced, idle, asked.playable),
+        /*
+         * 抜けたときの残り。段を下げたセッションは枠が空き、段 0 のライブも、並べられる本数を測ったあとはそのエンコードが空く
+         * (数えないと、本数が小さい機械で段 0 のライブが残りを使い切り、回線が悪くても段を下げられない)。
+         * 抜けても空かないこともある (CPU に残す 2 本が段を下げた変換で埋まっている) ので、残りは抜けたことにして出し直す。
+         * 音声だけ (`codec: "audio"`) は段を下げても枠を使わないので、抜けても空かない
+         */
+        afterLeaving:
           current !== null &&
           current.codec !== "audio" &&
-          current.rung !== 0 &&
-          current.alone(viewer),
+          current.alone(viewer) &&
+          (current.rung !== 0 || perDevice())
+            ? transcodeRoomFor(
+                lowered,
+                rung,
+                interlaced,
+                [...current.counted, ...idle],
+                asked.playable,
+              )
+            : null,
       });
       if (plan === "leave") leave();
-      release = plan === "stay" ? null : rungSlot(rung, shared());
+      const rungNow = rung;
+      release =
+        plan === "stay"
+          ? null
+          : rungSlot(rungNow, shared(), () =>
+              holdTranscode(lowered, rungNow, interlaced, asked.playable, idle),
+            );
       if (release === null) {
         refused = true;
-        release = () => undefined;
+        release = NO_SLOT;
         const kept = current;
         /*
          * 音声だけからは段 0 へ戻す。その段の映像を枠なしでエンコードし始めないため。
@@ -4929,11 +5853,15 @@ export function attend(connection: Connection): void {
         if (kept !== null && kept.asked.codec !== "audio" && sameAs()) {
           codec = kept.asked.codec;
           rung = kept.rung;
+          same = sameAs({ codec, rung });
         } else {
           codec = plain;
           rung = 0;
+          same = sameAs({ codec, rung });
+          decideStart();
         }
-        same = sameAs({ codec, rung });
+        // 段を下げられなかった断り書き (`busyNote`) だけを出す。H.264 に替えても、替えた理由は重ねない
+        downgrade = null;
       }
     }
 
@@ -4970,11 +5898,14 @@ export function attend(connection: Connection): void {
             ...(video ? {} : { video: false as const }),
           };
     connection.send(CHANNEL.control, 0n, json(notice));
-    if (downgraded && rung === 0 && codec === "h264")
+    if (downgrade !== null && rung === 0 && codec === "h264")
       connection.send(
         CHANNEL.control,
         0n,
-        json({ type: "notice", message: HEVC_TO_H264 } satisfies Notice),
+        json({
+          type: "notice",
+          message: downgradeNote(downgrade),
+        } satisfies Notice),
       );
     if (refused)
       connection.send(
@@ -4996,13 +5927,21 @@ export function attend(connection: Connection): void {
      * その場で渡すので、映像は 0.2 秒ほどで戻る
      */
     if (same && current !== null) {
-      release();
+      release.release();
       current.add(viewer);
       return;
     }
 
+    /*
+     * 段 0 のソフトウェアの AV1・H.265 を新しく始めるなら、決めた時点の残りのまま CPU に予約を取る (`Session.reserved`)。
+     * 共有したセッションに入るなら取らない (`watch` も、共有したら返す)
+     */
+    const reserved =
+      reserve && joined === undefined
+        ? holdUse(CPU, "live", { codec, rung: 0, interlaced: true })
+        : null;
     leave();
-    current = watch(want(), viewer, release);
+    current = watch(want(), viewer, release, reserved);
     dropWarm(serviceId, current);
   };
 
@@ -5069,7 +6008,7 @@ function openChase(
   asked: ChaseAsked,
   viewer: Viewer,
   hold?: () => boolean,
-  held?: () => void,
+  held?: Slot,
 ): Session | null {
   const tell = (notice: Notice) =>
     viewer.connection.send(CHANNEL.control, 0n, json(notice));
@@ -5078,7 +6017,7 @@ function openChase(
     return null;
   };
   const refuseHeld = (text: string): null => {
-    held?.();
+    held?.release();
     return refuse(text);
   };
 
@@ -5104,14 +6043,54 @@ function openChase(
    */
   const media = recordedMedia(path, program);
   if (!media.video && !media.audio) return refuseHeld(NO_MEDIA_CHASE);
+  /*
+   * WebSocket の追っかけ (`held` が無い) は、ここで録画の放送のコーデックに合わせてコーデックを決める。段を下げるなら `liveRungCodec`、
+   * 段 0 の AV1 は出せるか・CPU の残り (変換の下限込み) があるかを見る (`liveCodec`)。HTTP (`chaseStream`) は呼ぶ側が決めてある。
+   * 音声だけはコーデックを選ばない (段は音声のビットレートにだけ効く。`chaseForm`)
+   */
+  const interlaced = broadcast === "mpeg2" && transport === "ts";
+  let downgrade: Downgrade | null = null;
+  let picked = asked;
+  if (
+    held === undefined &&
+    media.video &&
+    !asked.raw &&
+    asked.codec !== "audio"
+  ) {
+    if (asked.rung !== 0)
+      picked = {
+        ...asked,
+        codec: liveRungCodec(
+          playableOr(asked.playable, asked.codec),
+          broadcast,
+          { rung: asked.rung, stated: asked.playable },
+        ),
+      };
+    else if (asked.codec === "av1") {
+      const decided = liveCodec({
+        codec: "av1",
+        interlaced,
+        playable: asked.playable,
+        room: { use: "transcode", except: [] },
+      });
+      picked = { ...asked, codec: decided.codec };
+      downgrade = decided.downgraded;
+    }
+  }
   const { codec, raw, rung, copy } = media.video
-    ? chaseForm(asked, transport, broadcast)
-    : { ...AUDIO_FORM, rung: 0 as Rung, copy: false };
+    ? chaseForm(picked, transport, broadcast)
+    : // 音声だけをリクエストされていれば段も残す (音声のビットレート。応答の `X-Denpa-Rung` と合わせる)
+      {
+        ...AUDIO_FORM,
+        rung: asked.codec === "audio" ? asked.rung : (0 as Rung),
+        copy: false,
+      };
   // 段を下げた追っかけも使う枠は 1 つ (下げないときと同じ)。コーデックは呼ぶ側 (`attend`・`chaseStream`) と `chaseForm` が選んである。音声だけは枠を使わない
   const release =
     raw || copy || codec === "audio"
-      ? (held ?? (() => undefined))
-      : (held ?? holdTranscode());
+      ? (held ?? NO_SLOT)
+      : (held ??
+        holdTranscode(codec, rung, broadcast !== "hevc", asked.playable));
   if (release === null) return refuse(BUSY);
   /*
    * **終えたら読むのをやめる** (`session.whenStopped` で立てる)。止めている間 (`hold`) に終わると、`followFile` は
@@ -5163,6 +6142,8 @@ function openChase(
     finished,
   };
   if (!raw) tell(timeline);
+  if (downgrade !== null && codec === "h264")
+    tell({ type: "notice", message: downgradeNote(downgrade) });
 
   let session: Session;
   try {
@@ -5192,10 +6173,12 @@ function openChase(
     );
   } catch (failure) {
     // 起こせなかった。取った枠は返す
-    release();
+    release.release();
     throw failure;
   }
-  session.whenStopped(release);
+  session.slot = release;
+  session.codecPlayable = asked.playable;
+  session.whenStopped(() => release.release());
   session.whenStopped(() => {
     reading.stopped = true;
   });

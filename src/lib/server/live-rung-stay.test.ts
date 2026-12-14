@@ -7,6 +7,7 @@ import { packetize, patSection, programMap } from "@danything/arib/synth";
 
 import { CHANNEL } from "#lib/live.js";
 
+import type { Held } from "./device-use";
 import type { HwDevice } from "./hwenc";
 
 /**
@@ -87,28 +88,31 @@ mock.module("./hwenc", () => ({
   hwEncode: () => ({ probed: true, devices: [GPU], message: "" }),
 }));
 
-/** その場で変換する本数の枠。1 本だけ */
-let used = 0;
+/**
+ * その場で変換する本数の枠。どの場所も合わせて 1 本だけ (数えるのは本物の `device-use.ts`)。
+ * 並べられる本数を測ったあとと同じく、段 0 のライブの変換も同じ枠に数える
+ */
+const { transcodesInUse, usesNow } = await import("./device-use");
+/** 並べられる本数を測ったか (`transcode.perDevice`)。測ったあとは、段 0 のライブから抜けると枠が空く */
+let measured = false;
 const actualTranscode = await import("./transcode");
 mock.module("./transcode", () => ({
   ...actualTranscode,
-  transcodeRoom: () => 1 - used,
-  holdTranscode: () => {
-    if (used >= 1) return null;
-    used++;
-    let held = true;
-    return () => {
-      if (!held) return;
-      held = false;
-      used--;
-    };
-  },
+  perDevice: () => measured,
+  transcodeRoom: (
+    _place: string,
+    _codec: string,
+    except: readonly Held[] = [],
+  ) =>
+    1 -
+    usesNow(except).filter((u) => u.use === "transcode" || u.use === "live")
+      .length,
 }));
 
 const { now, orm } = await import("./db");
 const { services } = await import("./schema");
 const { placeServices } = await import("./fake-channels");
-const { attend } = await import("./live");
+const { attend, warm } = await import("./live");
 const { Connection } = await import("./ws");
 
 orm()
@@ -183,7 +187,7 @@ describe("段を下げる枠が空かないとき", () => {
       ),
     );
     expect(tunes).toBe(1);
-    expect(used).toBe(1);
+    expect(transcodesInUse()).toBe(1);
     // もう 1 人が同じ段で観る (同じセッションを共有する)。a が抜けても枠は空かない
     b.connection.onmessage?.(tune(1));
     expect(tunes).toBe(1);
@@ -202,7 +206,94 @@ describe("段を下げる枠が空かないとき", () => {
     });
     await Bun.sleep(100);
     expect(tunes).toBe(1);
-    expect(used).toBe(1);
+    expect(transcodesInUse()).toBe(1);
+
+    a.connection.finish();
+    b.connection.finish();
+  });
+
+  test("ひとりで観ている段 0 から段を下げるときは、段 0 の変換を返してから枠を取る", async () => {
+    measured = true;
+    const a = viewer();
+    const tunesBefore = tunes;
+    a.connection.onmessage?.({
+      ...tune(0),
+      codec: "h264",
+      playable: ["h264"],
+    });
+    // 段 0 の変換を数えるまで待つ (ffmpeg を起こしたとき)
+    await until(() => usesNow().some((u) => u.use === "live"));
+    expect(tunes).toBe(tunesBefore + 1);
+
+    // 段 1 へ。抜けた段 0 の変換を数えたままだと枠が 0 になり、断られる
+    const before = a.notices.length;
+    a.connection.onmessage?.({
+      ...tune(1),
+      codec: "h264",
+      playable: ["h264"],
+    });
+    const answers = a.notices.slice(before);
+    expect(answers[0]).toMatchObject({ type: "tuned", rung: 1 });
+    expect(answers).not.toContainEqual(
+      expect.objectContaining({ type: "notice" }),
+    );
+    expect(transcodesInUse()).toBe(1);
+    expect(usesNow().filter((u) => u.use === "live")).toEqual([]);
+
+    a.connection.finish();
+  });
+});
+
+describe("先回りしただけのセッション (`warm`)", () => {
+  const h264 = (rung: number) => ({
+    ...tune(rung),
+    codec: "h264",
+    playable: ["h264"],
+  });
+
+  /** 段 0 の変換を数えているものが無くなるまで待つ (前のテストのセッションが終わるのを待つ) */
+  async function settled(): Promise<void> {
+    await until(() => usesNow().length === 0);
+  }
+
+  test("開いてすぐ段を下げても、先回りした段 0 の変換を枠に数えない", async () => {
+    measured = true;
+    await settled();
+    warm("CATV", "QC30", SERVICE, undefined, "h264");
+    await until(() => usesNow().some((u) => u.use === "live"));
+
+    const a = viewer();
+    a.connection.onmessage?.(h264(3));
+    expect(a.notices[0]).toMatchObject({ type: "tuned", rung: 3 });
+    expect(a.notices).not.toContainEqual(
+      expect.objectContaining({ type: "notice" }),
+    );
+    // チューナーを使えたら、先回りしたものを止める (`dropWarm`)。残るのは段 3 の枠だけ
+    await until(() => !usesNow().some((u) => u.use === "live"));
+    expect(transcodesInUse()).toBe(1);
+
+    a.connection.finish();
+  });
+
+  test("先回りしたセッションに誰かが入っていれば、今までどおり枠に数える", async () => {
+    measured = true;
+    await settled();
+    warm("CATV", "QC30", SERVICE, undefined, "h264");
+    await until(() => usesNow().some((u) => u.use === "live"));
+    // b が先回りしたものと同じ段 0 の H.264 で観る (同じセッションに入る)
+    const b = viewer();
+    const tunesBefore = tunes;
+    b.connection.onmessage?.(h264(0));
+    expect(b.notices[0]).toMatchObject({ type: "tuned", rung: 0 });
+    // 新しく選局していない (先回りしたセッションに入った)
+    expect(tunes).toBe(tunesBefore);
+
+    const a = viewer();
+    a.connection.onmessage?.(h264(3));
+    expect(a.notices[0]).toMatchObject({ type: "tuned", rung: 0 });
+    expect(a.notices).toContainEqual(
+      expect.objectContaining({ type: "notice" }),
+    );
 
     a.connection.finish();
     b.connection.finish();

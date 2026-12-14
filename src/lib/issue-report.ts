@@ -15,7 +15,8 @@
  * 入りきらなかったぶんは数を書き、全部はコピーかダウンロードしたものを貼ってもらう
  */
 
-import { pad, signalText } from "./format";
+import { dateTime, pad, signalText } from "./format";
+import type { WakeStatus } from "./server/power";
 import type { TunerSignal } from "./server/tuner";
 
 export type LogLevel = "info" | "warn" | "error";
@@ -51,7 +52,7 @@ interface IssueFields {
 
 export const ISSUE_NEW = "https://github.com/danything/denpa/issues/new";
 const ISSUE_TEMPLATE = "bug_report.yml";
-/** URL 全体の上限。GitHub は 8KB を超える URL を断る */
+/** URL 全体の上限。GitHub は 8 KB を超える URL を断る */
 export const URL_LIMIT = 8000;
 /** 1 行の上限。長い 1 行 (例外の中身を詰めたものなど) が枠を全部使わないように */
 const LINE_LIMIT = 400;
@@ -338,7 +339,19 @@ function agentParts(denpaVersion: string, agent: AgentEnvironment): string[] {
 }
 
 /**
+ * 「スリープからの復帰」の値。画面 (`Diagnostics.svelte`) と報告で同じ文言にする。
+ * 起こせなければ理由を、起こす録画があれば時刻を出す
+ */
+export function wakeText(wake: WakeStatus): string {
+  if (wake.problem !== null)
+    return `⚠ 録画の前にスリープから起こせません: ${wake.problem}`;
+  if (wake.at !== null) return `${dateTime(wake.at)} に起こします`;
+  return "起こす予定はありません";
+}
+
+/**
  * 報告の「環境」の欄。画面の「環境」の節と同じ中身を 1 行に。エージェントは 1 台ずつ並べ、1 台も無ければ「—」。
+ * スリープからの復帰は、サーバが Windows か Mac のとき (`wake` が null でないとき) だけ入れる。
  * 欄の上限 (`ENVIRONMENT_LIMIT`) を超えると後ろから切れるので、切り分けに効くもの (サーバの機材と端末) を先に、
  * 長い UA を最後に置く
  */
@@ -347,6 +360,8 @@ export function environmentText(parts: {
   server: string;
   cpu: string;
   gpu: string;
+  concurrency: string;
+  wake: WakeStatus | null;
   device: string;
   agents: readonly AgentEnvironment[];
   tuners: string;
@@ -357,6 +372,10 @@ export function environmentText(parts: {
     `サーバ: ${parts.server}`,
     `CPU: ${parts.cpu}`,
     `GPU: ${parts.gpu}`,
+    `同時に動かす本数: ${parts.concurrency}`,
+    ...(parts.wake === null
+      ? []
+      : [`スリープからの復帰: ${wakeText(parts.wake)}`]),
     `端末: ${parts.device}`,
     ...(parts.agents.length === 0
       ? ["エージェント: —"]

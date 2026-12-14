@@ -1,3 +1,4 @@
+import { eewReplay } from "#lib/server/eew.js";
 import { type DenpaEvent, sinceSent, subscribe } from "#lib/server/events.js";
 
 /** 何も起きなくても切られないよう、定期的に `ping` を送る */
@@ -34,9 +35,15 @@ export function GET() {
        */
       send(`event: hello\ndata: ${JSON.stringify(sinceSent())}\n\n`);
       /*
+       * **緊急地震速報は、持っている `tag` ごとの最後の通知を送り直す** (`replay`。音も切り替えも無い)。
+       * 追っかけ・録画からライブへ移る間に来た取消と、あとから開いた画面の文を埋める。ほかの通知は送り直さない
+       */
+      for (const notice of eewReplay())
+        send(`event: eew\ndata: ${JSON.stringify(notice)}\n\n`);
+      /*
        * **名前付きイベントで送る。** コメント行 (`: ping`) は接続を保つには
        * 十分だが、**EventSource の API からは見えない。** 遅い回線で TCP が
-       * 黙って切れると、画面側は「開いているつもりで何も来ない」接続を
+       * 黙って切れると、画面側は、開いたまま何も届かない接続を
        * 見分けられない。見えるイベントにすれば、画面側の監視が
        * 「しばらく何も届いていない」で切れた接続を見分けられる (`live-updates`)
        */

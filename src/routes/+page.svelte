@@ -57,6 +57,7 @@
     videoLossNote,
   } from "#lib/format.js";
   import { GROUPED_COOKIE } from "#lib/grouping.js";
+  import { keepPlace } from "#lib/keep-place.js";
   import { liveUpdates } from "#lib/live-updates.svelte.js";
   import { minuteClock } from "#lib/minute-clock.svelte.js";
   import {
@@ -130,18 +131,33 @@
        * 逆向き (行の無いファイル) を見ていないことが画面から分からなかった。
        * 動画そのものには触らないので、その数だけは出しておく
        */
-      const { checked, removed, restored, unreachable, swept, strays, pruned } =
-        form.reconcile;
+      const {
+        checked,
+        removed,
+        emptied,
+        restored,
+        unreachable,
+        skipped,
+        swept,
+        strays,
+        pruned,
+      } = form.reconcile;
       /*
        * 保存先に 1 本も見つからない回は、削除済みにしない (files.reconcile)。
-       * 保存先に繋がっていないことを、件数の代わりに出す
+       * 保存先に繋がっていないことを、件数の代わりに出す。選んだ保存先 (`library.json`) に繋がらない回は何もしない
        */
-      const parts = [
-        `照合 ${checked} 件`,
-        unreachable
-          ? "保存先に録画が 1 本も見つからないため、削除済みにしていません。保存先に繋がっているか確かめてください"
-          : `ファイルが無いため削除済みにした ${removed} 件`,
-      ];
+      const parts = skipped
+        ? ["保存先に繋がらないため、照合していません"]
+        : [
+            `照合 ${checked} 件`,
+            unreachable
+              ? "保存先に録画が 1 本も見つからないため、削除済みにしていません。保存先に繋がっているか確かめてください"
+              : `ファイルが無いため削除済みにした ${removed} 件`,
+          ];
+      if (emptied > 0)
+        parts.push(
+          `エンコードしたファイルが無いため、元の TS だけで残した ${emptied} 件`,
+        );
       if (restored > 0)
         parts.push(`保存先で見つかった削除済みの録画を戻した ${restored} 件`);
       if (swept > 0) parts.push(`録画の無い付属ファイルを削除 ${swept} 件`);
@@ -283,12 +299,13 @@
    */
   function openRecording(rec: Rec): void {
     const notes: DetailNote[] = [];
-    // error 列に入るのは**録画そのものの失敗だけ**。エンコードの理由は encode_error
-    if (rec.state === "failed" && rec.error) {
+    // error 列に入るのは**録画そのものの失敗だけ** (消しても残る)。削除の理由は deleted_reason、エンコードの理由は encode_error。
+    // 失敗してから消した録画は両方出す
+    if (rec.error) {
       notes.push({ title: "録画に失敗しました", text: rec.error });
     }
-    if (rec.deleted_at !== null && rec.error) {
-      notes.push({ title: "削除された理由", text: rec.error });
+    if (rec.deleted_at !== null && rec.deleted_reason) {
+      notes.push({ title: "削除された理由", text: rec.deleted_reason });
     }
     if (rec.encode_error) {
       notes.push({ title: "エンコードに失敗しました", text: rec.encode_error });
@@ -601,22 +618,63 @@
   let placed = false;
   async function place(): Promise<void> {
     const target = reversed ? null : catchUp(parts.past, unfinished);
-    if (target !== null) showPastUpTo(target.key);
+    if (target !== null && !returned) showPastUpTo(target.key);
     await tick();
     if (listBox === undefined) return;
     const list = listBox;
-    placeTimeline(list, target?.key ?? null, reversed);
+    if (!returned) placeTimeline(list, target?.key ?? null, reversed);
     // 字 (放送の字は後から届く) とポスターで行の高さが変わると、映した行がずれ、見出しの下で行が半分に切れる。
     // 届いてから、映した行 (無ければ「いま」の行) を元の高さに戻して合わせ直す。その間に自分で動かしていたら触らない (動かした所を奪わない)
     const before = window.scrollY;
     const restore = holdPlace(list, target?.key ?? null);
     await document.fonts.ready;
     requestAnimationFrame(() => {
-      if (Math.abs(window.scrollY - before) < 1) {
+      if (!returned && Math.abs(window.scrollY - before) < 1) {
         restore();
         alignTop(list);
       }
       ready = true;
+      fillSoon();
+    });
+  }
+
+  /*
+   * **戻ってきたら、離れる前に見ていた行を同じ高さに映す** (`#lib/keep-place.ts`)。履歴で戻ったとき・読み込み直したときと、
+   * 観る画面の「一覧へ戻る」で戻ってきたとき。開き直したとき (タブ・リンク) は上の開いたときの位置のまま。
+   * 覚えるのは見えている所のいちばん上の行と絞り込み (どちらもその場かぎりで、URL に無い)。
+   * 一覧は開いた瞬間に一部しか描かないので、ウィンドウのスクロール量だけでは戻せない (SvelteKit が戻す位置まで行が無く、先頭へ寄っていた)。
+   * 行まで描いてから送り、字とポスターが届いたら合わせ直す (`place` と同じ。その間に自分で動かしていたら触らない)。
+   * 開いたときの位置合わせ (`place`) は、これが来たらやめる
+   */
+  let returned = false;
+  /**
+   * 送るたびに読み直す、見えている所のいちばん上の行 (`trackPinned`)。**離れるときにはもう測れないことがある。**
+   * 番組表へ移る途中は前の画面を隠す (`Shell.svelte` の `GuidePending`) ので、そのときは行の位置がどれも 0 になる
+   */
+  let seenRow: ReturnType<typeof topRow> = null;
+  keepPlace<{ anchor: ReturnType<typeof topRow>; filter: Filter }>("home", {
+    capture: () =>
+      listBox === undefined
+        ? null
+        : { anchor: topRow(listBox) ?? seenRow, filter },
+    restore: (kept) => void putBack(kept.anchor, kept.filter),
+  });
+  async function putBack(
+    anchor: ReturnType<typeof topRow>,
+    shown: Filter,
+  ): Promise<void> {
+    returned = true;
+    filter = shown;
+    if (anchor !== null) showPastUpTo(anchor.key);
+    await tick();
+    if (listBox === undefined) return;
+    const list = listBox;
+    restoreRow(list, anchor, reversed);
+    const before = window.scrollY;
+    await document.fonts.ready;
+    requestAnimationFrame(() => {
+      if (Math.abs(window.scrollY - before) < 1)
+        restoreRow(list, anchor, reversed);
       fillSoon();
     });
   }
@@ -690,7 +748,9 @@
     if (pinFrame !== 0) return;
     pinFrame = requestAnimationFrame(() => {
       pinFrame = 0;
-      if (listBox !== undefined) pinned = topDay(listBox);
+      if (listBox === undefined) return;
+      pinned = topDay(listBox);
+      seenRow = topRow(listBox) ?? seenRow;
     });
   }
   // 描く行が替わったとき (足した・絞った・読み直した) も読み直す
@@ -739,6 +799,7 @@
     showFinished: data.showFinished,
     showDeleted: data.showDeleted,
     capacity: data.capacity,
+    storage: data.storage,
     encoding,
   });
 
@@ -759,6 +820,9 @@
           (item) => item.kind === "res" && item.res.end_at > item.res.start_at,
         )?.key ?? null
       );
+    },
+    get storageDown() {
+      return data.storage !== null;
     },
     deleting,
     cancelable,

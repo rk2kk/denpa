@@ -1,5 +1,6 @@
 /**
- * **録画をエンコードする枠。数えるのはジョブではなく、エンコードする ffmpeg の本数** (`ENCODE_CONCURRENCY`)。
+ * **録画をエンコードする枠。数えるのはジョブではなく、エンコードする ffmpeg の本数。** 上限は測った値から出す
+ * (`encode-choice.recordLimitNow`。`ENCODE_CONCURRENCY` があればその本数以下)。
  *
  * コーデックをいくつも選んだ録画は、コーデックごとに ffmpeg を 1 本ずつ同時に動かす (`encoder.runJob`)。
  * ジョブで数えると、3 つ選んだ録画 1 本で ffmpeg が 3 本になり、ライブや追っかけ再生と CPU (GPU) を取り合う。

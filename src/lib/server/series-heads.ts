@@ -13,6 +13,7 @@ import { affected, now, orm } from "./db";
 import {
   programs,
   recordedHistory,
+  recordedRecording,
   recordings,
   seriesHeads,
   seriesTitles,
@@ -256,6 +257,8 @@ async function observe(at: number): Promise<boolean> {
         tx.update(seriesTitles).set({ last_seen: at }).where(same).run();
       }
     });
+    // 書き終えた組の変化は、ここで覚える。後ろの組で失敗すると次は同じ番組から読み直すが、書き終えた行は変化として数えない
+    if (changed) unlearned = true;
     await pause();
   }
   observedThrough = through;
@@ -316,7 +319,7 @@ export async function relearn(): Promise<boolean> {
   for (const row of orm()
     .select({ name: recordings.name, service_name: recordings.service_name })
     .from(recordings)
-    .where(ne(recordings.state, "failed"))
+    .where(recordedRecording())
     .orderBy(asc(recordings.id))
     .all())
     seen(merged, row.service_name, row.name, null);

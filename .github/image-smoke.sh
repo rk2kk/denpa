@@ -78,7 +78,7 @@ denpa)
     '
 
     encoders=$(run /usr/local/bin/ffmpeg -hide_banner -encoders)
-    want="libx264 libsvtav1 libopus aac mjpeg h264_vaapi av1_vaapi hevc_vaapi h264_v4l2m2m hevc_v4l2m2m"
+    want="libx264 libsvtav1 libx265 libopus aac mjpeg h264_vaapi av1_vaapi hevc_vaapi h264_v4l2m2m hevc_v4l2m2m"
     arch=$(docker image inspect -f '{{.Architecture}}' "$image")
     # NVIDIA の NVENC は amd64、Rockchip の MPP は arm64 だけ (Dockerfile の ffmpeg 段)。MPP の .so は上の ld.so の確かめに入る。
     # NVENC のドライバのライブラリはホストから差し込まれるもので、イメージには無い (ld.so の確かめにも入らない)
@@ -109,9 +109,22 @@ denpa)
     ff -i in.ts -vf bwdif,scale=-2:720,format=yuv420p10le -c:v libsvtav1 -preset 12 \
         -c:a libopus -f matroska av1.mkv
     ff -i av1.mkv -f null -
+    # エンコーダを測る (encode-measure.ts)。エンコードする回の `-benchmark` の行と、元と比べる回の xpsnr の輝度が読めるか
+    bench=$(run /usr/local/bin/ffmpeg -hide_banner -nostdin -nostats -benchmark -y -i in.ts -map 0:v:0 -an -sn \
+        -vf bwdif,format=yuv420p -c:v libx264 -preset ultrafast -f matroska measure.mkv 2>&1) || { echo "測るエンコードが失敗しました" >&2; echo "$bench" >&2; exit 1; }
+    for want in "bench: utime=" "bench: maxrss="; do
+        grep -qF "$want" <<< "$bench" || { echo "-benchmark の行がありません: $want" >&2; echo "$bench" >&2; exit 1; }
+    done
+    xpsnr=$(run /usr/local/bin/ffmpeg -hide_banner -nostdin -nostats -i in.ts -i measure.mkv \
+        -filter_complex "[0:v:0]bwdif,format=yuv420p[r];[1:v:0]format=yuv420p[d];[r][d]xpsnr" -f null - 2>&1) || { echo "xpsnr で比べられませんでした" >&2; echo "$xpsnr" >&2; exit 1; }
+    grep -qE "XPSNR +y: *[0-9]" <<< "$xpsnr" || { echo "xpsnr の値がありません" >&2; echo "$xpsnr" >&2; exit 1; }
     # ライブと録画の変換 (live.ts・playback.ts)。fMP4、主音声だけ、H.264 の mkv の変換、音声だけ
     ff -i in.ts -vf bwdif=mode=send_frame -af "pan=stereo|c0=c0|c1=c0" -c:v libx264 -preset ultrafast -g 60 \
         -c:a aac -b:a 256k -ac 2 -f mp4 -movflags frag_keyframe+empty_moov+default_base_moof live.mp4
+    # AV1 を再生できない端末に送るライブの H.265 の引数 (libx265。GPU の H.265 と同じく hev1 で書かせる)
+    ff -i in.ts -vf bwdif=mode=send_frame,format=yuv420p -c:v libx265 -preset ultrafast -tune zerolatency \
+        -x265-params open-gop=0:repeat-headers=1:lookahead-slices=0:log-level=warning -tag:v hev1 -g 60 -c:a aac -b:a 256k -ac 2 \
+        -f mp4 -movflags frag_keyframe+empty_moov+default_base_moof live-hevc.mp4
     # 4K の局のライブ (live.ts の uhdVideoArgs)。10 ビットの映像を縮めて、HLG を SDR に直す (HLG_TO_SDR)
     ff -f lavfi -i testsrc2=size=640x360:rate=60000/1001:duration=1 \
         -vf "format=yuv420p10le,scale=-2:180,setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc:range=tv,zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p" \
@@ -119,6 +132,19 @@ denpa)
     ff -ss 0.5 -i h264.mkv -c:v libx264 -preset ultrafast -c:a aac -ac 2 \
         -f mp4 -movflags frag_keyframe+empty_moov stream.mp4
     ff -i h264.mkv -vn -c:a aac -f adts audio.aac
+    # ライブのソフトウェアの AV1・H.265 の段 3 (live.ts の softwareArgs。段 0 の引数に段の上限)。測るとき (encode-measure.ts) と同じく映像だけ。
+    # SVT-AV1 の上限つきの crf (`-crf 37 -maxrate`) が `lookahead=0` でも効き、段 3 の 600k に収まるかを、動きの多い 10 秒で見る
+    ff -f lavfi -i testsrc2=size=1440x1080:rate=30000/1001:duration=10 -vf noise=alls=40:allf=t \
+        -c:v mpeg2video -flags +ilme+ildct -b:v 15M -f mpegts busy.ts
+    ff -i busy.ts -map 0:v:0 -an -vf bwdif=mode=send_frame:deint=interlaced,fps=30000/1001,scale=-2:360 \
+        -fpsmax 60000/1001 -c:v libsvtav1 -preset 12 -crf 37 -maxrate 600000 -g 30 -svtav1-params lookahead=0 \
+        -f matroska rung3-av1.mkv
+    rate=$(run /usr/local/bin/ffprobe -v error -show_entries format=bit_rate -of csv=p=0 rung3-av1.mkv)
+    [ "$rate" -le 720000 ] || { echo "SVT-AV1 の段 3 が上限を超えました: ${rate} bit/s" >&2; exit 1; }
+    ff -i busy.ts -map 0:v:0 -an -vf bwdif=mode=send_frame:deint=interlaced,fps=30000/1001,scale=-2:360 \
+        -fpsmax 60000/1001 -c:v libx265 -preset ultrafast -tune zerolatency \
+        -x265-params open-gop=0:repeat-headers=1:lookahead-slices=0:log-level=warning -crf 28 -maxrate:v 600000 -bufsize:v 600000 \
+        -g 30 -tag:v hev1 -f matroska rung3-hevc.mkv
     # CM のチャプターを書き足す (cm.ts の chapterArgs)。H.264 の mkv にそのまま写して付ける
     run /usr/local/bin/bun -e '
         await Bun.write("chapters.txt", ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=1000\ntitle=A\n");

@@ -1,6 +1,6 @@
 # Mac に入れる
 
-**Apple Silicon の Mac なら、ターミナルの 1 行で denpa ごと立ち上がってブラウザが開きます** (入口の `install.sh` は Linux と同じで、OS を見て振り分ける)。
+**Mac なら、ターミナルの 1 行で denpa ごと立ち上がってブラウザが開きます** (入口の `install.sh` は Linux と同じで、OS を見て振り分ける)。
 Mac は管理者で流すので `sudo` を付け、パスワードを聞かれたら入れます。
 
 ```sh
@@ -10,8 +10,9 @@ curl -fsSL https://raw.githubusercontent.com/danything/denpa/main/install.sh | s
 引数は `… | sudo bash -s -- --uninstall` のように渡します (`--no-open` ブラウザを開かない / `--uninstall` 止めて外す / `--agent-only` エージェントだけ)。
 
 **denpa 本体もエージェントも、Mac の上でそのまま動かします。** Docker Desktop・OrbStack・コンテナは使いません。
-本体はリリースに添えた `denpa-<バージョン>-darwin-arm64.tar.gz` (bun・アプリ・ffmpeg・フォント・ブラウザへ配るデコーダ) で、
-エージェントは `denpa-agent-<バージョン>-darwin-arm64.tar.gz` (.NET の実行ファイル。[メニューバーのアプリ](#メニューバーのアプリ)も入っている) です。どちらも同じバージョンを入れます。
+本体はリリースに添えた `denpa-<バージョン>-darwin-<arm64 | x64>.tar.gz` (bun・アプリ・ffmpeg・フォント・ブラウザへ配るデコーダ) で、
+エージェントは `denpa-agent-<バージョン>-darwin-<arm64 | x64>.tar.gz` (.NET の実行ファイル。[メニューバーのアプリ](#メニューバーのアプリ)も入っている) です。どちらも同じバージョンを入れます。
+`install.sh` は Apple Silicon の Mac に `arm64` を、Intel の Mac に `x64` を入れます。
 
 1. **エージェント**: LaunchDaemon (`/Library/LaunchDaemons/io.github.danything.denpa-agent.plist`) に root で載せます。
    Mac の起動時に起動し、落ちたら起動し直し、止めるときは録画の終わりを待ちます (launchd に強制終了されないよう、待ちの上限を 6 時間より長くしてある)
@@ -21,7 +22,9 @@ curl -fsSL https://raw.githubusercontent.com/danything/denpa/main/install.sh | s
 **LaunchDaemon は root で動くので、誰もログインしていなくても録画でき、外から観られます。** そのために sudo で流します
 (sudo を付けなければ、install.sh がそう表示して止まる)。
 
-- **要るのは macOS だけです。** Homebrew も要りません。エージェントは USB を OS の IOKit で直に扱い、
+- **要るのは macOS 14 (Sonoma) 以降だけです。** Apple Silicon・Intel の Mac のどちらも同じです。
+  エージェントとメニューバーのアプリは .NET 11 の Native AOT で作っていて、その既定の最低バージョンが macOS 14 です。
+  それより古い macOS では install.sh が止まります。Homebrew も要りません。エージェントは USB を OS の IOKit で直に扱い、
   同梱の ffmpeg も macOS に最初からあるものにしか繋ぎません
 - **Developer ID の署名と公証はしていません。** curl で取ったファイルには「インターネットから来た」印 (隔離) が付かないので、
   Gatekeeper に止められません。ブラウザでダウンロードした tar.gz を手で渡したとき (`DENPA_AGENT_TARBALL` など) は、install.sh が印を外します。
@@ -32,16 +35,16 @@ curl -fsSL https://raw.githubusercontent.com/danything/denpa/main/install.sh | s
 - genkan (`http://denpa.localhost`) には繋ぎません。この Mac からは <http://localhost:3000>、LAN のほかの機器からは `http://<Mac の名前>.local:3000` で開きます
 - 本体とエージェントの tar.gz は、出所の証明でも確かめられます ([配布物を確かめる](install.md#配布物を確かめる))
 
-| 置き場                                     | 中身                                                                                                                                    |
-| ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------- |
-| `/Library/Application Support/denpa/`      | エージェントとメニューバーのアプリ (`bin/`)・本体 (`server/`)                                                                           |
-| `/Library/Application Support/denpa/data/` | DB (`denpa.db`) と、その隣の局ロゴ・鍵・本体の環境変数 `denpa.env`・本体を起こす `denpa.sh` (エージェントと組む合言葉が入る)。root だけ |
-| `/Library/LaunchDaemons/`                  | `io.github.danything.denpa.plist`・`io.github.danything.denpa-agent.plist`                                                              |
-| `/Library/LaunchAgents/`                   | `io.github.danything.denpa-tray.plist` (メニューバーのアプリをログインしたら起こす)                                                     |
-| `/Library/Logs/denpa/`                     | ログ (`denpa.log` は本体、`denpa-agent.log` はエージェント。回さずに足していく)                                                         |
-| `~/denpa/config/` (`DENPA_HOME`)           | エージェントの `tuners.json` / `channels.json`・`tls/` (`tls/pair-token` は組むときの合言葉)                                            |
-| `~/Movies/denpa/recorded`                  | 元の TS (`RAW_DIR`。エージェントと本体の両方が使う)                                                                                     |
-| `~/Movies/denpa/library`                   | 出来上がった録画 (`ENCODED_DIR`。Finder から見える)                                                                                     |
+| 置き場                                     | 中身                                                                                                                                                                          |
+| ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/Library/Application Support/denpa/`      | エージェントとメニューバーのアプリ (`bin/`)・本体 (`server/`)                                                                                                                 |
+| `/Library/Application Support/denpa/data/` | DB (`denpa.db`) と、その隣の局ロゴ・鍵・本体の環境変数 `denpa.env`・本体を起こす `denpa.sh` (エージェントと組む合言葉が入る)。root だけ                                       |
+| `/Library/LaunchDaemons/`                  | `io.github.danything.denpa.plist`・`io.github.danything.denpa-agent.plist`                                                                                                    |
+| `/Library/LaunchAgents/`                   | `io.github.danything.denpa-tray.plist` (メニューバーのアプリをログインしたら起こす)                                                                                           |
+| `/Library/Logs/denpa/`                     | ログ (`denpa.log` は本体、`denpa-agent.log` はエージェント。回さずに足していく)                                                                                               |
+| `~/denpa/config/` (`DENPA_HOME`)           | エージェントの `tuners.json` / `channels.json`・`tls/` (`tls/pair-token` は組むときの合言葉)                                                                                  |
+| `~/Movies/denpa/recorded`                  | 元の TS (`RAW_DIR`。エージェントと本体の両方が使う)                                                                                                                           |
+| `~/Movies/denpa/library`                   | 出来上がった録画 (`ENCODED_DIR`。Finder から見える)。設定の「録画」の「保存先」で外付けのディスクに変えられる ([録画を外付けのディスクに置く](#録画を外付けのディスクに置く)) |
 
 `~` は sudo を流した人のホームです。`data/` を root だけのものにしてあるのは、root で動くものの環境変数と合言葉を、ほかの人やほかのプログラムに
 読ませたり書き換えさせたりしないためです (`/Library/LaunchDaemons` の plist はだれでも読めるので、合言葉は書かない)。
@@ -101,11 +104,37 @@ root でないと書けないので、`sudo nano "/Library/Application Support/d
   この Mac で cloudflared のような前段を動かすときは、前段越しの人もループバックから来たように見えるので、ループバックを外して OIDC を使います
   ([auth.md](auth.md#前段の後ろに置くとき-trusted_proxies))
 
+## 録画を外付けのディスクに置く
+
+**録画の保存先は、設定の「録画」の「保存先」で選びます** ([library.md](library.md#置き場を別のディスクに移す))。
+「変更」を押すと `/Volumes/` の下の外付けのディスクが並びます。選んだディスクの直下の `denpa` フォルダが保存先になり、今の保存先の録画は denpa が移します。
+元の TS (`~/Movies/denpa/recorded`) はこの Mac に置いたままです。
+
+- 並ぶのはこの Mac に付いたディスクだけです。ネットワークのボリューム (SMB・NFS・AFP)・Time Machine のディスクは並べません。
+  Finder で繋いだ共有はそのユーザーのもので、ログアウトで外れ、root で動く本体から読めないことがあるためです (推定)
+- 読み取り専用のディスク (NTFS を含む) と FAT32 のディスクは選べません。exFAT か APFS でフォーマットしてから選びます。
+  exFAT は使えますが、書いている途中で抜くと壊れやすいので、取り外すときは Finder の「取り出す」を使います
+- **外付けのディスクの録画は、この Mac のほかのユーザーから読めることが多く、書き換えられることもあります。**
+  外付けのボリュームは所有者を無視してマウントされることが多く、本体は root で動くためです ([auth.md](auth.md#残る危険))
+- 保存先のディスクを抜いている間も録画は続きます。外れている間の動きは [library.md](library.md#保存先が外れたとき)
+
+**macOS のプライバシー保護で、外付けのディスクに書き込めないことがあります** (推定)。LaunchDaemon には許可を聞く画面が出ないので、
+確かめた結果に「macOS のプライバシー保護のため、このディスクに書き込めません」と出たら、システム設定の「プライバシーとセキュリティ」の
+「フルディスクアクセス」に `/Library/Application Support/denpa/server/bun` を足してから選び直します。
+上げ直して bun が入れ替わったあとも許可が残るかは、まだ確かめていません。
+
+**誰もログインしていない Mac は、外付けのディスクをマウントしないことがあります** (推定)。停電のあとに誰もログインしなければ、
+保存先は「繋がりません」のままで、録画は元の TS のまま残ってエンコードを待ちます。ログインしなくてもマウントさせるには、次を流してから再起動します。
+
+```sh
+sudo defaults write /Library/Preferences/SystemConfiguration/autodiskmount AutomountDisksWithoutUserLogin -bool true
+```
+
 ## スリープ
 
 **録画・ライブ視聴・エンコードの間は、本体が Mac をスリープさせません** (IOKit の `PreventUserIdleSystemSleep`。src/lib/server/awake.ts)。
 止めるのは操作が無いことによるスリープだけで、画面は消えてかまいません。蓋を閉じる・メニューの「スリープ」は止めません。
-録画を始める 5 分前からもスリープさせません。`pmset -g assertions` に `denpa: recording, live viewing or encoding` として出ます (pmset が ASCII でない名前を出さないので英語)。
+録画を始める 5 分前から、録画が実際に始まるまでスリープさせません。エンコードは、待ち行列で待っている間もスリープさせません (録画が終わってからエンコードが始まるまでも含む)。`pmset -g assertions` に `denpa: recording, live viewing or encoding` として出ます (pmset が ASCII でない名前を出さないので英語)。
 
 **次の録画の 3 分前に、スリープから起こします。** 本体が IOKit の `IOPMSchedulePowerEvent` で起こす予約を 1 つ置き、
 次の録画が変わるたびに置き直します (録画が無ければ取り消す)。予約は `pmset -g sched` に `denpa` の名前で出ます。
@@ -145,15 +174,17 @@ Docker Desktop か OrbStack を起動するよう表示します。途中で止�
 
 ## 別の機械へ移す
 
-**別の機械 (Linux の Docker Compose や Kubernetes) へ移すとき**は、設定の「連携」の「denpa を別の機械へ移す」で書き出します。
+**別の機械 (新しい Mac・Windows・Linux の Docker Compose や Kubernetes) へ移すとき**は、設定の「連携」の「denpa を別の機械へ移す」で書き出します。
 ファイルはブラウザでダウンロードされます。録画のフォルダ (`~/Movies/denpa/library`・`~/Movies/denpa/recorded`) は自分で写します
 ([migrate.md](migrate.md#別の機械へ移す))。
+録画が外付けの HDD (ボリュームの直下の `denpa`) にあり、新しい機械も Mac か Windows なら、HDD を新しい機械に挿し、
+取り込む前に保存先に選べば写さずに済みます ([migrate.md](migrate.md#hdd-を挿して保存先に選ぶ))。Windows と行き来するなら HDD は exFAT にします。
 
 ## Linux と違うところ
 
 - **チューナーは IT930x の機材 (PX-MLT5 系・PX-Q3U4 など)・PX-S1UD・Sony CECH-ZD1 J・PIXELA PIX-DT295・Xbox One Digital TV Tuner (ケーブルだけ)・PX-W3U3 などの ASICEN 系 (試験的) だけ。** macOS には DVB が無いので、
-  PT2/PT3 のような PCI の機材は使えません。IT930x の機材 ([tuner-it930x.md](tuner-it930x.md)) と PX-S1UD ([tuner-px-s1ud.md](tuner-px-s1ud.md)) と CECH-ZD1 J と PIX-DT295 と Xbox One Digital TV Tuner ([tuner-xbox-one.md](tuner-xbox-one.md)) はエージェントが IOKit で USB を直に持ちます (カーネルの拡張は要りません。
-  Mac の実機ではまだ確かめていません)。
+  PT2/PT3 のような PCI の機材は使えません。IT930x の機材 ([tuner-it930x.md](tuner-it930x.md)) と PX-S1UD ([tuner-px-s1ud.md](tuner-px-s1ud.md)) と CECH-ZD1 J と PIX-DT295 と Xbox One Digital TV Tuner ([tuner-xbox-one.md](tuner-xbox-one.md)) はエージェントが IOKit で USB を直に持ちます (カーネルの拡張は要りません)。
+  この方式で Mac の実機で動いた報告があるのは、CECH-ZD1 J と PX-S1UD (初めて開いたときの受信まで) だけです。
   ASICEN 系は、エージェントの隣の子プロセス (`bin/asicen/denpa-asicen`。asicen-userland を組み込んだもの) が IOKit の経路の libusb で開きます。
   ファームウェア (`asicen-loader.bin`) は配布物に入っていないので、`~/denpa/config/firmware/` に置きます。実機では確かめていません
   ([tuners.md](tuners.md#px-w3u3-など-asicen-userland試験的))
@@ -161,11 +192,11 @@ Docker Desktop か OrbStack を起動するよう表示します。途中で止�
   usbfs を直接扱えないので、**macOS 標準の PC/SC (PCSC.framework) 越し**に扱います
   (`Pcsc.cs`)。`denpa-agent --card` はそのリーダーを並べます ([読めないとき](#カードが読めないとき))。動いている間はリーダーを
   排他で使うので、他のアプリはカードを使えません
-- **エンコードは Apple の VideoToolbox (H.264・H.265) を使えれば使い、使えなければソフトウェアで** (SVT-AV1・x264)。
-  起動時の試しのエンコードで決めます ([encode.md](encode.md#mac-でエンコードする))。AV1 はソフトウェアだけです
+- **エンコードは Apple の VideoToolbox (H.264・H.265) とソフトウェア (SVT-AV1・x264) から選びます。**
+  VideoToolbox が使えるかは起動時の試しのエンコードで確かめ ([encode.md](encode.md#mac-でエンコードする))、どれを使うかは測った結果で選びます ([encode.md](encode.md#エンコーダの選び方))。AV1 はソフトウェアだけです
 - エンコードの進み具合は、エンコードできたコマ数から出します。Linux のように ffmpeg の読み位置 (`/proc`) は読めないので、
   尺が測れなかった録画は割合が動きません (出来上がりは変わらない)
-- **Apple Silicon だけ** (配布物は `darwin-arm64` だけ)
+- **Apple Silicon (`darwin-arm64`) と Intel (`darwin-x64`) の Mac で動きます。** Intel の Mac は実機で確かめていません ([確かめたこと](#確かめたこと))
 
 ## 確かめたこと
 
@@ -176,9 +207,11 @@ Docker Desktop か OrbStack を起動するよう表示します。途中で止�
   本体を `bun server.js` で起こして画面・フォント・デコーダが返ることを見る。install.sh で本体ごと入れて root の LaunchDaemon で動き、
   本体がエージェントと組むところまで。Docker の本体からの移行は偽の docker で流す (`tests/install-mac-migrate.sh`)。メニューバーのアプリは、組んで起こして落ちないこと・
   LaunchAgent に載ること・上げ直すと動いているものを止めること・外すと消えることまで
-- **Mac の実機でチューナーとカードを繋いで確かめたのは、以前の方式 (ファームウェアを入れる方式) の PIX-DT295 の報告 (#2218) だけです** ([tuners.md](tuners.md#pixela-pix-dt295))。それも前のバージョン
-  (エージェントがユーザーの LaunchAgent) のときのものです
-- **まだ確かめていないこと**: root の LaunchDaemon で動くエージェントから USB の機材とカードリーダー (PC/SC) を使えるか、VideoToolbox で
+- **Intel の Mac** (CI の `macos-26-intel`。test.yml の `server-macos (x64)`・`agent-macos-x64`): 配布物の ffmpeg と `bun server.js` は arm64 と同じことを見る。
+  エージェントは組んで起こし、`--status` が答えるところまで。install.sh で入れる流れは arm64 だけで流す
+- **Mac の実機でチューナーとカードを繋いで動いた報告は、PIX-DT295 (ファームウェアを入れる以前の方式) と CECH-ZD1 J だけです。** PIX-DT295 (#2218、[tuners.md](tuners.md#pixela-pix-dt295)) は、
+  エージェントがユーザーの LaunchAgent だった前のバージョンの報告です。CECH-ZD1 J ([#3679](https://github.com/danything/denpa/issues/3679)) は、root の LaunchDaemon で動くエージェントで、内蔵の差し込み口に挿したカードで復号でき、VideoToolbox の H.265 でライブを観られました
+- **まだ確かめていないこと**: root の LaunchDaemon で動くエージェントから CECH-ZD1 J 以外の USB の機材とカードリーダー (PC/SC) を使えるか (PX-S1UD は初めて開いたときの受信まで報告がある)、VideoToolbox で
   エンコードした録画の画質と大きさ、スリープから起こす予約で録画が始まるか、実機の Docker からの移行、メニューバーのアプリの見た目と、
   そこからターミナルで更新する流れ。実機で当てるのは
   `sudo "/Library/Application Support/denpa/bin/denpa-agent" --card` など (下の手順でエージェントを止めてから)
@@ -216,7 +249,7 @@ Apple のドライバには速さの設定 (`AllowAlternativeFiDi`。`man SmartC
 **CECH-ZD1 J の差し込み口は PC/SC も CCID ドライバも通りません。** エージェントが IOKit で CECH-ZD1 J を開き、
 中の USB ブリッジを通してカードと通信します ([tuners.md](tuners.md#sony-cech-zd1-j))。上のドライバの切り替えは関係ありません。
 カードを読む前にチューナーと同じく CECH-ZD1 J を開くので、**映像も映らないなら、カードより先に開くところで止まっています。**
-Mac の実機ではまだ確かめていません。
+Mac の実機で復号できた報告があります ([#3679](https://github.com/danything/denpa/issues/3679))。
 
 切り分けは `denpa-agent --card` で。動いているエージェントが CECH-ZD1 J を開いたままにしているので、先に止め、終わったら戻します。
 

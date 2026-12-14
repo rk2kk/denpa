@@ -41,9 +41,9 @@ namespace Denpa.Agent;
 /// </para>
 ///
 /// <para>
-/// **観る局が決まっていれば、その局の PMT と ECM の答えがそろった時点で溜めるのをやめる** (<paramref name="services"/>)。ライブは 1 局しか観ないので、
+/// **観る局が決まっていれば、その局の PMT と ECM の答えがそろった時点で溜めるのをやめる** (<paramref name="services"/>)。ライブも録画も 1 局しか使わないので、
 /// ワンセグやデータ放送の局の PMT を待たない。まだ PMT か ECM の答えが無い局のスクランブルされたパケットは、そろうまで捨てる (<see cref="Drops"/>)。
-/// 局を決めない利用者 (録画) がいれば、今までどおり PAT の全部の局を待つ。
+/// 局を決めない利用者 (契約の復号テスト・局を渡さない古い denpa の録画) がいれば、今までどおり PAT の全部の局を待つ。
 /// </para>
 ///
 /// <para>
@@ -77,13 +77,12 @@ public sealed class Descrambler(
     /// <summary>いま鍵を問い合わせて復号しているか (<c>keysWanted</c>)</summary>
     private bool _keys = true;
 
-    private const int PacketSize = 188;
-    private const byte SyncByte = 0x47;
-
     /// <summary>
     /// 先頭で溜める上限。**超えたら揃うのを待たずに流し始める。** PAT・PMT・ECM はどれも 0.1 秒ほどの
     /// 間隔で来るので普通は 1 MB も溜まらない。揃わないのはカードに合わない局か壊れた TS で、
-    /// 待ち続けると何も出てこなくなる。8 MB は衛星の中継器まるごと (6 MB/秒ほど) でも 1 秒ちょっと
+    /// 待ち続けると何も出てこなくなる。8 MB は衛星の中継器まるごと (6 MB/秒ほど) でも 1 秒ちょっと。
+    /// **カードの応答が遅くても、この上限には届かない。** 応答を待つ間は次のパケットへ進まない (<see cref="Ask"/>) ので、溜めたぶんは増えず、
+    /// 読み出しのキュー (TunerPool.cs) に積まれる。上限に届くのは、待っている PAT・PMT・ECM のどれかが来ないとき
     /// </summary>
     public const int HoldLimit = 8 * 1024 * 1024;
 
@@ -93,7 +92,7 @@ public sealed class Descrambler(
     /// </summary>
     private const long RetryPackets = 25_000;
 
-    private byte[] _carry = new byte[PacketSize * 2];
+    private byte[] _carry = new byte[TsSync.Packet * 2];
     private int _carryLength;
     private bool _synced;
     private long _packets;
@@ -226,6 +225,9 @@ public sealed class Descrambler(
 
     /// <summary>復号したパケットの数</summary>
     public long Decoded => Volatile.Read(ref _decoded);
+
+    /// <summary>読んだパケットの数 (スクランブルされていなかったものも含む)</summary>
+    public long Packets => Volatile.Read(ref _packets);
 
     /// <summary>
     /// スクランブルされていたのに鍵が無い・鍵が合わないので**そのまま流した**パケットの数 (契約の無いものは数えない)。
@@ -372,21 +374,21 @@ public sealed class Descrambler(
 
         void Append(int pid, byte[] section)
         {
-            var count = (section.Length + 1 + PacketSize - 5) / (PacketSize - 4);
+            var count = (section.Length + 1 + TsSync.Packet - 5) / (TsSync.Packet - 4);
             var counter = FirstCounter(pid) is { } next ? next - count : 0;
             var at = 0;
             for (var index = 0; index < count; index++)
             {
-                var packet = new byte[PacketSize];
+                var packet = new byte[TsSync.Packet];
                 Array.Fill(packet, (byte)0xFF);
-                packet[0] = SyncByte;
+                packet[0] = TsSync.Byte;
                 packet[1] = (byte)((index == 0 ? 0x40 : 0) | (pid >> 8));
                 packet[2] = (byte)pid;
                 packet[3] = (byte)(0x10 | ((counter + index) & 0x0F));
                 var start = 4;
                 // pointer_field 0
                 if (index == 0) packet[start++] = 0;
-                var take = Math.Min(PacketSize - start, section.Length - at);
+                var take = Math.Min(TsSync.Packet - start, section.Length - at);
                 section.AsSpan(at, take).CopyTo(packet.AsSpan(start));
                 at += take;
                 head.AddRange(packet);
@@ -399,7 +401,7 @@ public sealed class Descrambler(
     {
         for (var at = 0; at < _held; at++)
         {
-            var packet = _hold.AsSpan(at * PacketSize, PacketSize);
+            var packet = _hold.AsSpan(at * TsSync.Packet, TsSync.Packet);
             if (TsSync.Pid(packet) == pid) return packet[3] & 0x0F;
         }
         return null;
@@ -440,16 +442,19 @@ public sealed class Descrambler(
 
     /// <summary>
     /// 録れたものを丸ごと復号して書く (<c>/denpa/decode</c> と <c>--decode-file</c>)。書いたバイト数を返す。
-    /// <paramref name="read"/> は読んだそのままの塊を受け取る (復号する前にスクランブルされていたパケットを数える)
+    /// <paramref name="read"/> は読んだそのままの塊を受け取る (復号する前にスクランブルされていたパケットを数える)。
+    /// <paramref name="cancel"/> が立ったら、塊の切れ目で <see cref="OperationCanceledException"/> を送出する
+    /// (denpa が復号のリクエストを切ったら、数 GB を最後まで読まない)
     /// </summary>
-    public long DecodeAll(Stream input, Stream output, Action<ReadOnlySpan<byte>>? read = null)
+    public long DecodeAll(Stream input, Stream output, Action<ReadOnlySpan<byte>>? read = null, CancellationToken cancel = default)
     {
-        var buffer = new byte[PacketSize * 1024];
+        var buffer = new byte[TsSync.Packet * 1024];
         var decoded = new ArrayBufferWriter<byte>();
         long written = 0;
         int count;
         while ((count = input.Read(buffer)) > 0)
         {
+            cancel.ThrowIfCancellationRequested();
             read?.Invoke(buffer.AsSpan(0, count));
             decoded.ResetWrittenCount();
             Decode(buffer.AsSpan(0, count), decoded);
@@ -465,8 +470,8 @@ public sealed class Descrambler(
     /// <summary>溜めているぶんを書き出す。**終わりに 1 回**。尻尾の半端なバイトは捨てる</summary>
     public void Flush(IBufferWriter<byte> output)
     {
-        var whole = _carryLength >= PacketSize && _carry[0] == SyncByte;
-        if (whole) Take(_carry.AsSpan(0, PacketSize), output);
+        var whole = _carryLength >= TsSync.Packet && _carry[0] == TsSync.Byte;
+        if (whole) Take(_carry.AsSpan(0, TsSync.Packet), output);
         _carryLength = 0;
         if (_holding) Settle();
         Release(output);
@@ -476,20 +481,20 @@ public sealed class Descrambler(
     private int Scan(ReadOnlySpan<byte> data, IBufferWriter<byte> output)
     {
         var at = 0;
-        while (data.Length - at >= PacketSize)
+        while (data.Length - at >= TsSync.Packet)
         {
-            if (_synced && data[at] == SyncByte)
+            if (_synced && data[at] == TsSync.Byte)
             {
-                Take(data.Slice(at, PacketSize), output);
-                at += PacketSize;
+                Take(data.Slice(at, TsSync.Packet), output);
+                at += TsSync.Packet;
                 continue;
             }
             // 並びが崩れた。**0x47 が 188 バイトおきに 2 つ続くところ**で合わせ直す (1 つだけだと中身の 0x47 に合わせてしまう)
             _synced = false;
-            var found = TsSync.FindPair(data, at, PacketSize);
+            var found = TsSync.FindPair(data, at, TsSync.Packet);
             at = found;
             // 最後の 188 バイトの中の 0x47 は、次が来るまで同期バイトか決まらない
-            if (found + PacketSize >= data.Length) return at;
+            if (found + TsSync.Packet >= data.Length) return at;
             _synced = true;
         }
         return at;
@@ -508,9 +513,9 @@ public sealed class Descrambler(
         var held = _holding;
         if (held)
         {
-            _hold ??= new byte[PacketSize * 1024];
-            if ((_held + 1) * PacketSize > _hold.Length) Array.Resize(ref _hold, _hold.Length * 2);
-            packet.CopyTo(_hold.AsSpan(_held++ * PacketSize));
+            _hold ??= new byte[TsSync.Packet * 1024];
+            if ((_held + 1) * TsSync.Packet > _hold.Length) Array.Resize(ref _hold, _hold.Length * 2);
+            packet.CopyTo(_hold.AsSpan(_held++ * TsSync.Packet));
             if ((packet[1] & 0x80) == 0 && packet[3] >> 6 != 0)
             {
                 var ecm = Route(packet);
@@ -526,7 +531,7 @@ public sealed class Descrambler(
         if (_draining && Drain(packet)) return;
         if (_checking && Check(packet)) return;
 
-        var room = output.GetSpan(PacketSize)[..PacketSize];
+        var room = output.GetSpan(TsSync.Packet)[..TsSync.Packet];
         packet.CopyTo(room);
         if (Unscramble(room, Route(room), usable: true))
         {
@@ -538,7 +543,7 @@ public sealed class Descrambler(
             }
             _undecodable++;
         }
-        output.Advance(PacketSize);
+        output.Advance(TsSync.Packet);
     }
 
     private Ecm? Route(ReadOnlySpan<byte> packet) => _route[TsSync.Pid(packet)] ?? _only;
@@ -563,7 +568,7 @@ public sealed class Descrambler(
         // 鍵の要らない利用者だけなら触らない (スクランブルされたままとしても数えない)
         if (!_keys || (packet[1] & 0x80) != 0 || packet[3] >> 6 == 0) return false;
         var start = PayloadStart(packet);
-        if (start == PacketSize)
+        if (start == TsSync.Packet)
         {
             // 中身の無いパケット (アダプテーションだけ) は、印を下ろすだけで済む
             packet[3] &= 0x3F;
@@ -600,7 +605,7 @@ public sealed class Descrambler(
     /// </summary>
     private bool Verify(Span<byte> payload, Ecm ecm, int control, int pid)
     {
-        Span<byte> original = stackalloc byte[PacketSize];
+        Span<byte> original = stackalloc byte[TsSync.Packet];
         original = original[..payload.Length];
         payload.CopyTo(original);
         _garbled[pid] = false;
@@ -631,7 +636,7 @@ public sealed class Descrambler(
     private bool Ready(out bool narrowed)
     {
         narrowed = false;
-        if ((long)_held * PacketSize >= HoldLimit)
+        if ((long)_held * TsSync.Packet >= HoldLimit)
         {
             Log.Write($"PAT・PMT・ECM が揃う前に {HoldLimit / 1024 / 1024} MB 溜まったので、待たずに流します");
             return true;
@@ -676,8 +681,8 @@ public sealed class Descrambler(
     }
 
     /// <summary>
-    /// 溜めるのをやめてよい PAT・PMT か (<see cref="TablesReady"/>)。**全部の局を待つ (録画がいる) なら、覚えたものでは流し始めない。**
-    /// 覚えた PAT・PMT を使うのは観る局だけで溜めるのをやめるときに限る。録画は本物の PAT・PMT がそろうのを待つ
+    /// 溜めるのをやめてよい PAT・PMT か (<see cref="TablesReady"/>)。**全部の局を待つ (局を決めない利用者がいる) なら、覚えたものでは流し始めない。**
+    /// 覚えた PAT・PMT を使うのは観る局だけで溜めるのをやめるときに限る。全部の局を待つときは本物の PAT・PMT がそろうのを待つ
     /// </summary>
     private bool TablesSettle() => TablesReady() && (Narrowed() is not null || !Unconfirmed());
 
@@ -784,16 +789,16 @@ public sealed class Descrambler(
         _stray.Clear();
         // 観る局だけで溜めるのをやめた。ほかの局の PMT と ECM の答えがそろうまで、鍵を持てないものは捨てる (Drops)
         _draining = narrowed && _keys && !AllReady();
-        _drainUntil = _packets + HoldLimit / PacketSize;
+        _drainUntil = _packets + HoldLimit / TsSync.Packet;
         // 覚えた PAT・PMT で流し始めた。本物で確かめ終わるまで、復号できないものを捨てる (Check)
         var recalled = narrowed && _keys && Unconfirmed();
         _checking = recalled;
-        _checkUntil = _packets + HoldLimit / PacketSize;
+        _checkUntil = _packets + HoldLimit / TsSync.Packet;
         if (_held == 0) return;
         var usable = new bool[_held];
         for (var at = _held - 1; at >= 0; at--)
         {
-            var packet = _hold.AsSpan(at * PacketSize, PacketSize);
+            var packet = _hold.AsSpan(at * TsSync.Packet, TsSync.Packet);
             var control = packet[3] >> 6;
             if ((packet[1] & 0x80) != 0 || control == 0) continue;
             var ecm = Route(packet);
@@ -809,7 +814,7 @@ public sealed class Descrambler(
         var kept = 0;
         for (var at = 0; at < _held; at++)
         {
-            var packet = _hold.AsSpan(at * PacketSize, PacketSize);
+            var packet = _hold.AsSpan(at * TsSync.Packet, TsSync.Packet);
             if (_draining && Drops(packet))
             {
                 _dropped++;
@@ -829,7 +834,7 @@ public sealed class Descrambler(
                 }
                 _undecodable++;
             }
-            if (kept != at) packet.CopyTo(_hold.AsSpan(kept * PacketSize));
+            if (kept != at) packet.CopyTo(_hold.AsSpan(kept * TsSync.Packet));
             kept++;
         }
         _held = kept;
@@ -920,7 +925,7 @@ public sealed class Descrambler(
             _head = null;
         }
         if (_held == 0) return;
-        output.Write(_hold.AsSpan(0, _held * PacketSize));
+        output.Write(_hold.AsSpan(0, _held * TsSync.Packet));
         _hold = null;
         _held = 0;
     }
@@ -929,16 +934,16 @@ public sealed class Descrambler(
     private static int PayloadStart(ReadOnlySpan<byte> packet)
     {
         var control = (packet[3] >> 4) & 0x03;
-        if ((control & 0x01) == 0) return PacketSize;
+        if ((control & 0x01) == 0) return TsSync.Packet;
         if ((control & 0x02) == 0) return 4;
         var start = 5 + packet[4];
-        return start <= PacketSize ? start : -1;
+        return start <= TsSync.Packet ? start : -1;
     }
 
     private void Parse(ReadOnlySpan<byte> packet)
     {
         var start = PayloadStart(packet);
-        if (start is < 0 or PacketSize) return;
+        if (start is < 0 or TsSync.Packet) return;
         var pid = TsSync.Pid(packet);
         var unitStart = (packet[1] & 0x40) != 0;
         var section = pid == 0 ? _pat

@@ -278,7 +278,13 @@ public sealed class It930xBridge
     private readonly Action<string>? _trace;
     private readonly Lock _gate = new();
     private byte _sequence;
-    private bool _stale;
+
+    /// <summary>
+    /// 次のコマンドの前に、EP 0x81 に残っている応答を捨てる (<see cref="Drain"/>)。作ったときは true (最初のコマンドの前にも捨てる)。
+    /// 開き直す前の USB のハンドルで送ったコマンドの応答が残っていると、最初のコマンド (QUERYINFO) の応答と取り違えるため。
+    /// スリープからの復帰のあとに開き直したとき、QUERYINFO に 5 バイトの応答が返った記録がある (#3522。残っていた応答かは確かめていない)
+    /// </summary>
+    private bool _stale = true;
 
     /// <param name="sleep">待つ (ms)。テストは時計を進めるだけにする</param>
     /// <param name="trace">コマンドを 1 行ずつ出す先 (<c>--trace</c>)</param>
@@ -314,14 +320,15 @@ public sealed class It930xBridge
                 // 遅れて届いた応答を、次のコマンドの応答と取り違えないように捨てる (Drain)
                 _stale = true;
                 _trace?.Invoke($"応答なし 0x{command:X4} #{sequence:X2} ({timeoutMs} ms)");
-                throw new It930xException($"IT930x の応答がありません (コマンド 0x{command:X4}、{timeoutMs} ms)");
+                throw new It930xException(
+                    $"IT930x の応答がありません (コマンド 0x{command:X4}、送ったシーケンス番号 0x{sequence:X2}、{timeoutMs} ms)", It930xFailure.Timeout, command);
             }
             var reply = buffer[..got];
-            // 位置 1 は送ったシーケンス番号が返ると推定している (SDK は読まない)。実機で確かめるまでは記録に出すだけにする
+            // 位置 1 は送ったシーケンス番号が返ると推定している (SDK は読まない)。実機で確かめるまでは記録と失敗の文に出すだけにする
             _trace?.Invoke($"応答 #{(got > 1 ? reply[1] : 0):X2} {Convert.ToHexString(reply)} ({Stopwatch.GetElapsedTime(started).TotalMilliseconds:F1} ms)");
             try
             {
-                return It930xFrame.Parse(reply, replyLength, command);
+                return It930xFrame.Parse(reply, replyLength, command, sequence);
             }
             catch (It930xException)
             {
@@ -438,7 +445,7 @@ public sealed class It930xBridge
         syncBytes ??= SyncBytes;
         if (syncBytes.Count != TsInputs) throw new ArgumentException($"入力は {TsInputs} つです ({syncBytes.Count})", nameof(syncBytes));
         _used = [.. syncBytes.Select(sync => sync != 0)];
-        for (var port = 0; port < TsInputs; port++) WriteRegister(TsEnable + (uint)port, 0);
+        CloseTsInputs();
         WriteRegister(IgnoreSyncByte, 0);
 
         // IT9300_setOutTsType (出力は USB。シリアル・パラレルの出力ではないので、その 2 つはここでは触らない)
@@ -559,7 +566,7 @@ public sealed class It930xBridge
 
     /// <summary>
     /// 入力 0〜4 のうち使う入力 (<see cref="ConfigureTs"/> で同期バイトが 0 でないもの) を全部開ける (SDK の <c>IT930x_probe</c> の「Enable TsPort」: <c>IT9300_enableTsPort</c> を入力ごと → <c>IT9300_setIgnoreFail</c>)。
-    /// 開けるのは最初の受信機を開いたときの 1 回で、受信機ごとには開け閉めしない。SDK と IT930x の仕様書 6.4 も、受信を始める・止めるときは EP 0x84 の転送要求だけを出し入れし、入力には触らない。
+    /// 開けるのは TS を流している受信機が 0 から 1 になるときで、閉じるのは 1 から 0 になるとき (<see cref="CloseTsInputs"/>)。受信機ごとには開け閉めしない。
     /// 5 つの入力は 1 つの経路にまとまるので、ほかの入力が流している間に 1 つだけ開け閉めしない
     /// </summary>
     /// <remarks>使わない入力は閉じたままにする (IT930x の仕様書 5)</remarks>
@@ -574,16 +581,101 @@ public sealed class It930xBridge
     }
 
     /// <summary>
+    /// 入力 0〜4 を全部閉じるだけで、EP 0x84 はリセットしない (TS を流している受信機が無くなったとき。<see cref="It930xDevice.Pause"/>)。
+    /// EP 0x84 の読み出しは続けたままなので、リセットして読み出しを失敗させない。閉じる前にブリッジに入っていた TS は、そのまま EP 0x84 から読む
+    /// </summary>
+    public void CloseTsInputs()
+    {
+        for (var port = 0; port < TsInputs; port++) WriteRegister(TsEnable + (uint)port, 0);
+    }
+
+    /// <summary>
     /// 入力 0〜4 を全部閉じ、<see cref="InputsOffSettleMs"/> 待ってから EP 0x84 をリセットする (SDK の <c>DRV_ResetRxPort</c> の閉じる側。
     /// <c>p_br_reg_mp2_sw_rst</c> に 1 を書いてから 0 を書く)。機材を閉じるときと、開いたときに溢れていてリセットし直すとき (<see cref="ResetTs"/>) に使う。
     /// IT930x の仕様書 6.4 の公開の実装は受信の終わりにブリッジへ書かず、入力も開けたまま。こちらは閉じるときに入力を閉じる (<see cref="It930xDevice"/> の閉じる順)
     /// </summary>
     public void DisableTsInputs()
     {
-        for (var port = 0; port < TsInputs; port++) WriteRegister(TsEnable + (uint)port, 0);
+        CloseTsInputs();
         _sleep(InputsOffSettleMs);
         WriteRegister(Mp2Reset, 1);
         WriteRegister(Mp2Reset, 0);
+    }
+
+    // PID の表 (IT930x の仕様書 6.2)。共通の欄は全入力で 1 組、ほかは入力 0〜4 ごと
+    /// <summary>共通の欄の有効フラグ (bit 0)</summary>
+    public const uint PidEntryEnable = 0xDA14;
+    /// <summary>共通の欄の PID の bit7〜0</summary>
+    public const uint PidEntryLow = 0xDA16;
+    /// <summary>共通の欄の PID の bit12〜8 (bit4〜0)</summary>
+    public const uint PidEntryHigh = 0xDA17;
+    /// <summary>入力ごとの欄の番号 (6 ビット)。書くと、共通の欄の中身がその入力の表に入る</summary>
+    public static readonly IReadOnlyList<uint> PidIndex = [0xDA15, 0xDA26, 0xDA2A, 0xDA2E, 0xDA80];
+    /// <summary>入力ごとのモード (2 ビット)</summary>
+    public static readonly IReadOnlyList<uint> PidMode = [0xDA13, 0xDA25, 0xDA29, 0xDA2D, 0xDA7F];
+    /// <summary>入力ごとの PID のオフセットの bit7〜0</summary>
+    public static readonly IReadOnlyList<uint> PidOffsetLow = [0xDA81, 0xDA83, 0xDA85, 0xDA87, 0xDA89];
+    /// <summary>入力ごとの PID のオフセットの bit12〜8</summary>
+    public static readonly IReadOnlyList<uint> PidOffsetHigh = [0xDA82, 0xDA84, 0xDA86, 0xDA88, 0xDA8A];
+    /// <summary>PID の表の欄の数</summary>
+    public const int PidEntries = 64;
+    /// <summary>NULL パケットの PID</summary>
+    public const int NullPid = 0x1FFF;
+
+    /// <summary>
+    /// PID の表の共通の欄を書く間に持つロック (IT930x の仕様書 6.2)。共通の欄は全入力で 1 組なので、入力ごとに表を書き終えるまで、
+    /// ほかの入力の表の書き込みを交ぜない。ブリッジ (USB デバイス) ごとに 1 つ
+    /// </summary>
+    private readonly Lock _pidTableGate = new();
+
+    /// <summary>
+    /// 入力 <paramref name="input"/> で NULL パケット (PID 0x1FFF) を PID の表で落とす (IT930x の仕様書 6.2 の「落とす手順」の 1〜3)。
+    /// 表を空にし、1 つの欄に 0x1FFF を入れ、モードを「落とす」(0) にしてまとめる設定に 0x03 を書く。
+    /// まとめる設定を書いたあと (<see cref="ConfigureTs"/>) に呼ぶ。先に書くと、<see cref="ConfigureTs"/> の 0x01 で表が使われなくなる。
+    /// **モード 0 で表の PID が落ちるかは実機で確かめていない** (仕様書 6.2 の食い違い)。落ちたかは受け取った TS を数えて確かめる (<see cref="It930xNullCheck"/>)
+    /// </summary>
+    public void DropNull(int input)
+    {
+        lock (_pidTableGate)
+        {
+            // 1. 表を空にする。欄の番号は 0x00〜0x3F をそのまま書く (表を空にする関数の形)。どの欄も PID 0x1FFF・無効になる
+            WriteRegister(PidEntryEnable, 0);
+            WriteRegister(PidEntryHigh, NullPid >> 8);
+            WriteRegister(PidEntryLow, NullPid & 0xFF);
+            for (var entry = 0; entry < PidEntries; entry++) WriteRegister(PidIndex[input], (byte)entry);
+            // 2. 欄 0 に 0x1FFF を有効で入れる。欄の番号は「番号 + 1」を書く (欄を足す関数の形。どの欄に入っても、ほかは無効なので結果は同じ)
+            WriteRegister(PidEntryHigh, NullPid >> 8);
+            WriteRegister(PidEntryLow, NullPid & 0xFF);
+            WriteRegister(PidEntryEnable, 1);
+            WriteRegister(PidIndex[input], 1);
+        }
+        ResumeDropNull(input);
+    }
+
+    /// <summary>
+    /// 落とす手順の 3 だけを書く (IT930x の仕様書 6.2)。モード ← 0、まとめる設定 ← 0x03、PID のオフセットの bit12〜8 ← 0、bit7〜0 ← 0 の順。
+    /// 表を書いてある入力で、<see cref="KeepNull"/> のあとにもう一度落とすときに使う
+    /// </summary>
+    public void ResumeDropNull(int input)
+    {
+        WriteRegister(PidMode[input], 0);
+        WriteRegister(TsAggregateMode + (uint)input, 0x03);
+        WriteRegister(PidOffsetHigh[input], 0);
+        WriteRegister(PidOffsetLow[input], 0);
+    }
+
+    /// <summary>
+    /// 入力 <paramref name="input"/> で NULL パケットを落とすのをやめる (IT930x の仕様書 6.2 の「元に戻す手順」)。モード ← 0、まとめる設定を読んで bit0 だけを残して書く。
+    /// 表の中身は残す (仕様書 11.3 で選んだ形。bit1 が 0 の間は表が TS に効かない)。読んでから書くまでの間に、ほかのスレッドのコマンドを入れない
+    /// </summary>
+    public void KeepNull(int input)
+    {
+        WriteRegister(PidMode[input], 0);
+        lock (_gate)
+        {
+            var current = ReadRegister(TsAggregateMode + (uint)input);
+            WriteRegister(TsAggregateMode + (uint)input, (byte)(current & 0x01));
+        }
     }
 
     /// <summary>
@@ -765,6 +857,30 @@ public sealed class It930xBridge
     {
         var reply = Command(It930xFrame.QueryInfo, [1], 4, timeoutMs);
         return (uint)((reply[0] << 24) | (reply[1] << 16) | (reply[2] << 8) | reply[3]);
+    }
+
+    /// <summary>
+    /// 動いているファームウェアのバージョンを確かめる (コマンドが失敗したあとに、機材が初期化されたかを見分けるため。<see cref="It930xDevice.Fail"/>)。
+    /// EP 0x81 に残っている応答を捨ててから QUERYINFO を送り、応答が無いか壊れていれば、もう 1 回だけ送る。
+    /// 2 回とも <see cref="It930xException"/> なら null を返す。USB の抜けなどほかの失敗は、そのまま呼ぶ側に返す
+    /// </summary>
+    public uint? Firmware()
+    {
+        It930xException? last = null;
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            try
+            {
+                lock (_gate) _stale = true;
+                return Version();
+            }
+            catch (It930xException error)
+            {
+                last = error;
+            }
+        }
+        _trace?.Invoke($"QUERYINFO が 2 回とも失敗しました ({last?.Message})");
+        return null;
     }
 
     /// <summary>

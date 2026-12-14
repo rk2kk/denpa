@@ -11,8 +11,12 @@ import { PACKET, SYNC, withCrc } from "./psi.js";
 // 組み立てる道具と一緒にここから取るテストがある (denpa の logo.test.ts) ので、そのまま出しておく
 export { withCrc };
 
-const be = (value: number) => [(value >> 8) & 0xff, value & 0xff];
-const be32 = (value: number) => [...be(value >>> 16), ...be(value & 0xffff)];
+/** 大きい桁が先の 16 ビット・32 ビット (synth-mmt.ts・synth-mmt-av.ts も使う) */
+export const be = (value: number) => [(value >> 8) & 0xff, value & 0xff];
+export const be32 = (value: number) => [
+  ...be(value >>> 16),
+  ...be(value & 0xffff),
+];
 
 /** 表のバージョンと、何本に分けたうちのどれか。指定しなければバージョン 0・セクション 0/0 */
 export interface SectionPart {
@@ -534,12 +538,13 @@ export function tdtPacket(unixMs: number): Uint8Array {
   );
 }
 
-/** PAT。サービス ID → PMT の PID */
+/** PAT。サービス ID → PMT の PID。`part` で何セクションかに分けた表の 1 つを作る */
 export function patSection(
   programs: [number, number][],
   transportStreamId = 1,
+  part: SectionPart = {},
 ): Uint8Array {
-  const body = head(0x00, transportStreamId);
+  const body = head(0x00, transportStreamId, part);
   for (const [serviceId, pmtPid] of programs) {
     body.push(...be(serviceId), 0xe0 | (pmtPid >> 8), pmtPid & 0xff);
   }

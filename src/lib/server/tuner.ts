@@ -255,14 +255,18 @@ function put(agent: Agent, path: string, body: unknown): Promise<Response> {
  * 同じ局が `(type, network_id, service_id)` の別キーになると番組一覧が重複するので、
  * CS の network_id 7 を 6 に揃える。BS / GR は据え置き。
  */
-export function normalizeAgentChannels(channels: AgentChannel[]): AgentChannel[] {
+export function normalizeAgentChannels(
+  channels: AgentChannel[],
+): AgentChannel[] {
   return channels.map((ch) =>
     ch.type === "CS" && ch.networkId === 7 ? { ...ch, networkId: 6 } : ch,
   );
 }
 
 export async function getChannels(agent: Agent): Promise<AgentChannel[]> {
-  return normalizeAgentChannels(await get(agent, "/denpa/channels", array(AGENT_CHANNEL)));
+  return normalizeAgentChannels(
+    await get(agent, "/denpa/channels", array(AGENT_CHANNEL)),
+  );
 }
 
 /**
@@ -358,7 +362,7 @@ const lastLists = new Map<number, AgentTuner[]>();
 
 /**
  * 全部のエージェントの、最後に返した一覧。**エージェントには訊かない** (ホームを開くたびに待たせないため)。
- * 予約の割り振り (`scheduler.resolveConflicts`) が割り振るたびに訊く。起動してから一度も返していなければ空
+ * 一覧は、エージェントに訊いたとき (`tunerList`。予約の割り振り・振り分け・設定の「チューナー」など) に新しくなる。起動してから一度も返していなければ空
  */
 export function lastTuners(): AgentTuner[] {
   return [...lastLists.values()].flat();
@@ -591,15 +595,8 @@ export async function openChannelStream(
   after: readonly StreamUse[] = [],
   /** デバッグ用の名指し。このチューナーだけで選局し、ほかへ振り替えない (docs/agent.md「デバッグ用の名指し」) */
   pin: string | null = null,
-  /**
-   * 観る局 (放送の service_id)。1 局だけを観るとき (ライブ) に渡す。エージェントは選局の先頭で、この局の PMT と鍵がそろえば
-   * ほかの局を待たずに流し始める (docs/agent.md「B25 の復号もカードリーダーも自前」)。TS をまるごと使う録画は渡さない
-   */
-  service: number | null = null,
   /** 答え (レスポンスヘッダ) を待つ上限 (ms)。`openChannel` の `answerWithin` */
   answerWithin: number | null = null,
-  /** 復号して使う局 (`services.id`)。`openChannel` の `keyed` */
-  keyed: number | null = null,
 ): Promise<ReadableStream<Uint8Array>> {
   return (
     await openChannel(
@@ -610,9 +607,8 @@ export async function openChannelStream(
       priority,
       after,
       pin,
-      service,
+      null,
       answerWithin,
-      keyed,
     )
   ).stream;
 }
@@ -761,8 +757,8 @@ function settlePending(agent: number, askedAt: number): void {
       pending.delete(p);
 }
 
-/** 振り分けで一覧を訊くときに答えを待つ上限 (ms)。落ちたエージェントのせいで、ライブの選局を長く待たせない */
-const ROUTE_ASK_WAIT = 3_000;
+/** 振り分けで一覧を訊くときに答えを待つ上限 (ms)。落ちたエージェントのせいで、ライブの選局を長く待たせない。録画の割り振り (`scheduler.ts`) も使う */
+export const ROUTE_ASK_WAIT = 3_000;
 
 /**
  * 送る所を決めて、手元の数え (`pending`) に足す。**局を受けられるエージェントが 1 台だけなら一覧を訊かずにそこへ送る**

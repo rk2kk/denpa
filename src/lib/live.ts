@@ -21,8 +21,8 @@ import type { Pace, Rung } from "./rungs";
 /**
  * エンコード方式 ([stream.md](../../docs/stream.md#エンコード))。`av1` は量を採るが、SVT-AV1 が溜め込むぶん放送の今から
  * 1 秒ほど離れる (`server/live.ts` の `videoArgs`)。`h264` は速さを採り、どの端末でも出る。
- * `hevc` (H.265) は**ライブのエンコーダが GPU のときだけ**出す (ソフトウェアのエンコーダを組んでいない。`#lib/hw.ts` の
- * `SOFTWARE_CODECS`)。出せるかはサーバが決めて画面に渡す (`server/viewing.ts` の `ViewingOptions.hevc`)。段 0 の追っかけでは出さない (段を下げると `rungCodec` が選ぶことがある)。
+ * `hevc` (H.265) は**GPU に載るか、ソフトウェアの x265 で流せると測ったときだけ**出す (`server/live.ts` の `liveHevc`。ソフトウェアの H.265 は
+ * AV1 を再生できない端末にだけ送る)。出せるかはサーバが決めて画面に渡す (`server/viewing.ts` の `ViewingOptions.hevc`)。段 0 の追っかけでは出さない (段を下げると `rungCodec` が選ぶことがある)。
  * **画面の既定は「自動」** (`#lib/live-choice.ts` の `autoCodec`)。指示で省かれたときの既定は `h264` のまま (テレビのアプリ)。
  * MPEG-2 (放送のまま) は「エンコードしない」なのでここに並べない (`TuneCommand.raw`)
  */
@@ -413,8 +413,8 @@ type ChaseCommand = {
   at?: number;
   /** どの音声を出すか。`TuneCommand.audio` と同じ理屈 */
   audio?: string;
-  /** どのコーデックでエンコードするか。省くと `h264` */
-  codec?: LiveCodec;
+  /** どのコーデックでエンコードするか。省くと `h264`。`audio` は音声だけ (`TuneCommand.codec` と同じ) */
+  codec?: LiveCodec | "audio";
   /** 何本目の字幕か。省くと 1 本目 */
   caption?: number;
   /** 字幕の第何言語を出すか (1〜8)。省くと第 1 言語 */
@@ -467,8 +467,9 @@ type TuneCommand = {
    */
   rung?: Rung;
   /**
-   * 端末が再生できるコーデック。段を下げるとき、サーバはこの中から AV1 → H.265 → H.264 の順に GPU でエンコードできる最初のものを選び、
-   * 無ければソフトウェアの H.264 にする。省くと `codec` と H.264
+   * 端末が再生できるコーデック。段を下げるとき、サーバはこの中から AV1 → H.265 → H.264 の順に、残りのある GPU でエンコードできるか、
+   * その段をソフトウェアで流せて CPU に残りがある最初のものを選び、
+   * 無ければ H.264 にする (`server/live.ts` の `rungCodec`)。省くと `codec` と H.264
    */
   playable?: LiveCodec[];
 };

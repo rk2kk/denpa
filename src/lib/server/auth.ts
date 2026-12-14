@@ -7,13 +7,14 @@ import { pwaNames } from "./manifest";
 import { enabled as oidcEnabled } from "./oidc";
 
 /**
- * 誰を通すか。**どこでも通る方法が 3 つと、エンドポイントを限った方法が 2 つ。**
+ * 誰を通すか。**どこでも通る方法が 3 つと、エンドポイントや操作を限った方法が 3 つ。**
  *
  * | 方法 | 何者か |
  * | --- | --- |
- * | `TRUSTED_NETWORKS` | 信頼するネットワークから、知っている名前 (`knownHost`) で来た人。何も聞かずに通す |
+ * | `TRUSTED_NETWORKS` | 信頼するネットワークから、許可した名前 (`knownHost`) で来た人。何も聞かずに通す |
  * | OIDC のログイン | 画面から入る人 (`docs/auth.md`)。ブラウザで観る・端末に保存もこの控え (Cookie) で通る |
  * | アクセストークン (`Bearer denpa_…`) | ペアリングしたアプリ (`device-auth.ts`) |
+ * | アプリの WebView の Cookie (`denpa_app`) | アプリの WebView。読むものとデータ放送の中継だけ (`appCookieAllows`) |
  * | 使い捨てのチケット | ライブ視聴の WebSocket だけ (`tickets.ts`) |
  * | Hybridcast の中継のトークン | Hybridcast のアプリの読み込みだけ (`hc-relay.ts`。下の `OPEN_PATHS`) |
  *
@@ -23,6 +24,9 @@ import { enabled as oidcEnabled } from "./oidc";
 
 /** Hybridcast の中継のトークンの形式 (16 バイトを 16 進で書いたもの)。`hc-relay.ts` もこれで確かめる */
 export const HC_TOKEN = "[0-9a-f]{32}";
+
+/** 緊急地震速報を受ける URL の秘密の形式 (32 バイトの乱数を base64url で書いた 43 字)。`eew.ts` もこれで確かめる */
+export const EEW_SECRET = "[A-Za-z0-9_-]{43}";
 
 /**
  * 素通しにするエンドポイント。
@@ -41,6 +45,9 @@ export const HC_TOKEN = "[0-9a-f]{32}";
  * - **Hybridcast のアプリの中継** (`/api/bml/hc/<トークン>/…`)。アプリは使い捨てのオリジンの iframe にいて、
  *   そこからの読み込みにはログインの cookie が付かない。推測できないトークンが許可証で、出すのはログインした人にだけ
  *   (`POST /api/bml/hc`。hc-relay.ts)
+ * - **sonae から緊急地震速報を受ける所** (`POST /api/eew/<秘密>`)。sonae の Webhook はヘッダーを付けられないので、
+ *   URL の秘密 (32 バイトの乱数) だけで通す。信頼するネットワークの中でも、秘密が合わなければ 404 (eew.ts。設定の「連携」で出す)。
+ *   秘密の長さと字の種類まで縛るので、ほかの形のパスはいつもの認証へ回る
  */
 const OPEN_PATHS = [
   /^\/login(\/|$)/,
@@ -49,6 +56,7 @@ const OPEN_PATHS = [
   /^\/manifest\.webmanifest$/,
   /^\/api\/device\/(code|token)$/,
   new RegExp(`^/api/bml/hc/${HC_TOKEN}/`),
+  new RegExp(`^/api/eew/${EEW_SECRET}$`),
 ];
 
 export function isOpenPath(pathname: string): boolean {
@@ -86,7 +94,7 @@ export function warnIfClosed(): void {
  *
  * 接続元のアドレスも書く。localhost で入ると Docker の中継を通って思わぬアドレスに見えることがあり、
  * 本人が見れば何を `TRUSTED_NETWORKS` に足せばよいか分かる (相手のアドレスを相手に返すだけ)。
- * 信頼するネットワークの中から知らない名前で来たときは (`foreignHost`)、そう書く
+ * 信頼するネットワークの中から許可していない名前で来たときは (`foreignHost`)、そう書く
  */
 export function denied(address = "", host: string | null = null): Response {
   const text = !configured()
@@ -133,16 +141,7 @@ export function sameOrigin(request: Request, url: URL): boolean {
 
 /**
  * **アクセストークン (テレビのアプリ) では使わせない操作を断る理由。** ブラウザの人 (信頼するネットワーク・OIDC) なら null。
- * 呼ぶ側は 403 と、この文を `message` にして返す。端末に渡した資格で次のことをさせない (docs/auth.md「アプリのペアリング」)
- *
- * - DB を持ち出す・入れ替える (denpa を別の機械へ移す、EPGStation・EDCB からの引き継ぎ)
- * - 録画の通知を送る先 (Webhook) を追加・切り替え・削除・テスト送信する
- * - 世帯のニコニコのアカウントを差し替える
- * - 番組ランキングへの参加を切り替える
- * - ほかのテレビのアプリのアクセストークンを取り消す
- * - エージェントを登録・名前の変更・URL の変更・削除する (設定の「受信」)
- * - チューナーの定義・カードリーダーを書き換える、カードの契約と復号を確かめる (設定の「受信」のチューナーの節)
- * - 設定の「その他」のログと、エージェントごとのバージョン・チューナー・カードリーダーを読む (断った理由だけを返す)
+ * 呼ぶ側は 403 と、この文を `message` にして返す。端末に渡した資格でさせない操作の一覧は docs/auth.md「アプリのペアリング」
  */
 export function tokenRefusal(locals: { token?: number }): string | null {
   return locals.token === undefined
@@ -154,7 +153,7 @@ export function tokenRefusal(locals: { token?: number }): string | null {
  * **何も聞かずに通す相手か。** 見るのはアドレス (`TRUSTED_NETWORKS`、CIDR の
  * カンマ区切り)。名前は `foreignHost` で別に確かめる (hooks が両方を見る)。
  *
- * **ここに当たり、名前も知っていれば OIDC も掛からない。** LAN のテレビのアプリ (denpa-tv)
+ * **ここに当たり、名前も許可したものなら OIDC も掛からない。** LAN のテレビのアプリ (denpa-tv)
  * に資格情報を入れずに使わせるのが狙い。
  */
 export function trusted(address: string): boolean {
@@ -216,14 +215,14 @@ const reported = new Set<string>();
 const MAX_REPORTED = 64;
 
 /**
- * **知らない名前で来ていれば、その名前を返す** (`knownHost` に当たらないもの)。どれも知っていれば null。
+ * **許可していない名前で来ていれば、その名前を返す** (`knownHost` に当たらないもの)。どれも許可した名前なら null。
  * 名前が無ければ空文字 (通さない)。
  *
  * 見るのは `Host` と、`HOST_HEADER` を設定していればそのヘッダも (adapter が名前に使うほう)。
  * `Host` はブラウザのスクリプトから変えられないが、`X-Forwarded-Host` のようなヘッダは
  * 同じオリジンからなら付けられるので、どちらか片方だけでは足りない。
  *
- * 信頼するネットワークの中から来たときに呼ぶ (hooks)。知らない名前なら、ログに理由を 1 度だけ出す
+ * 信頼するネットワークの中から来たときに呼ぶ (hooks)。許可していない名前なら、ログに理由を 1 度だけ出す
  */
 export function foreignHost(headers: Headers, address: string): string | null {
   const names = [headers.get("host")];
@@ -237,7 +236,7 @@ export function foreignHost(headers: Headers, address: string): string | null {
   if (!reported.has(host) && reported.size < MAX_REPORTED) {
     reported.add(host);
     console.warn(
-      `[auth] 信頼するネットワーク (${address}) から、知らない名前「${host || "(名前なし)"}」で来たので、ログインなしでは通しません。` +
+      `[auth] 信頼するネットワーク (${address}) から、許可していない名前「${host || "(名前なし)"}」で来たので、ログインなしでは通しません。` +
         "この名前で開くなら ALLOWED_HOSTS に足してください (docs/auth.md)",
     );
   }

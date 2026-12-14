@@ -62,6 +62,7 @@ import {
   services,
 } from "./schema";
 import { seriesParts } from "./series-heads";
+import { ensureDir, reachable } from "./storage";
 import { parseTitle } from "./title";
 import { busy as transferBusy, BUSY_MESSAGE } from "./transfer";
 
@@ -203,9 +204,11 @@ function temporaryPath(
  * 書きかけのうち、`keep` に無いもの (もう対象に無い・取り込み済みになった) を消す。
  *
  * 置き場は元の TS の置き場の直下と、保存先のシリーズのフォルダ (`libraryPath` の形式)。
- * 走るのは一度に 1 つだけ (`start`) なので、ここで見つかるものは誰も書いていない
+ * 走るのは一度に 1 つだけ (`start`) なので、ここで見つかるものは誰も書いていない。
+ * 保存先に繋がらない間は、同じ場所に付いた別のディスクのものを消さないよう何もしない (`storage.reachable`)
  */
 export function sweepTemporaries(keep: ReadonlySet<string>): number {
+  if (!reachable()) return 0;
   const dirs = [config.rawDir, config.encodedDir];
   try {
     for (const entry of readdirSync(config.encodedDir, {
@@ -339,7 +342,7 @@ function placement(
   };
 }
 
-/** EPGStation の局の名前 (`/channels`)。知らない局の名前を写すのに使う */
+/** EPGStation の局の名前 (`/channels`)。denpa に無い局の名前を写すのに使う */
 type ChannelNames = ReadonlyMap<number, string>;
 
 /** {@link importOne} が要るもの。取るのに使う相手・EPGStation の局の名前・止めるための signal */
@@ -393,7 +396,9 @@ async function importOne(
     file,
     existing,
   );
-  mkdirSync(dir, { recursive: true });
+  // 保存先の側は storage.ensureDir を通す (繋がらなければ作らずに例外にする)。元の TS の置き場は今までどおり作る
+  if (file.raw) mkdirSync(dir, { recursive: true });
+  else ensureDir(dir);
   const result = await downloadVideo(
     context.client,
     file.id,
@@ -414,7 +419,7 @@ async function importOne(
     return "missing";
   }
 
-  // 局は denpa の局から引く (`serviceByChannel`)。知らない局なら名前だけ写す
+  // 局は denpa の局から引く (`serviceByChannel`)。denpa に無い局なら名前だけ写す
   const channelId = isId(recorded.channelId) ? recorded.channelId : null;
   const service = channelId === null ? undefined : serviceByChannel(channelId);
   const extended = isObject(recorded.rawExtended)
@@ -517,7 +522,7 @@ function historyImported(source: string): boolean {
 }
 
 /**
- * 局を ONID・SID で引く。知らない局なら undefined。**アンテナの局を先に、無ければケーブルの局。**
+ * 局を ONID・SID で引く。denpa に無い局なら undefined。**アンテナの局を先に、無ければケーブルの局。**
  * 引き継ぎ元は局を ONID・SID だけで持ち、アンテナとケーブルの再送信を分けない。
  * denpa はケーブルの局の内部 ID だけをずらしている (`tuner.serviceKey`) ので、ID の小さいほうがアンテナの局
  */
@@ -570,7 +575,7 @@ export function insertRule(values: RuleValues, source: string): void {
 
 /**
  * 録画の履歴を 1 件入れる。**`sources` のどれかで取り込み済みなら飛ばす** (入れるときの `source` は先頭)。
- * 局の名前 (`serviceName`) は、呼ぶ側が denpa の局から引き、知らない局なら引き継ぎ元の名前を渡す。
+ * 局の名前 (`serviceName`) は、呼ぶ側が denpa の局から引き、denpa に無い局なら引き継ぎ元の名前を渡す。
  * 下見なら件数だけ数える
  */
 export function addHistory(
@@ -986,7 +991,7 @@ function checkSpace(
       record(`空きを読めません: ${where} (取り込む ${formatSize(need.bytes)})`);
       continue;
     }
-    const keep = Math.max(0, config.diskLowThreshold);
+    const keep = config.diskLowThreshold;
     record(
       `置き場 ${where}: 取り込む ${formatSize(need.bytes)} / 空き ${formatSize(free)} (残す量 ${formatSize(keep)})`,
     );
@@ -1048,7 +1053,7 @@ async function importRecordings(
 
   if (options.apply) {
     mkdirSync(config.rawDir, { recursive: true });
-    mkdirSync(config.encodedDir, { recursive: true });
+    ensureDir(config.encodedDir);
   }
   checkSpace(pending, options);
 

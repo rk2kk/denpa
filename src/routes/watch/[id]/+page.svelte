@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { goto } from "$app/navigation";
   import { resolve } from "$app/paths";
   import { onMount, untrack } from "svelte";
 
@@ -15,6 +16,8 @@
   import DataBroadcast, {
     pressD,
   } from "#lib/components/player/DataBroadcast.svelte";
+  import EewButtons from "#lib/components/player/EewButtons.svelte";
+  import EewNote from "#lib/components/player/EewNote.svelte";
   import Extras from "#lib/components/player/Extras.svelte";
   import FactsAside from "#lib/components/player/FactsAside.svelte";
   import { stageFullscreen } from "#lib/components/player/fullscreen.svelte.js";
@@ -64,6 +67,7 @@
     type Notice,
   } from "#lib/components/Toasts.svelte";
   import { programDetail, recordingFacts } from "#lib/detail.svelte.js";
+  import { eewActive, eewScreen } from "#lib/eew-alert.svelte.js";
   import {
     clock,
     cmNoteWorthShowing,
@@ -114,6 +118,8 @@
     scene: data.scene,
     ready: () => ready,
     indoor: () => data.indoor,
+    realtime: () => ({ live: data.liveCodecs, uhd: data.uhdCodecs }),
+    storage: () => data.storage,
     hasData: () => data.hasData,
     autoStart: () => data.autoStart,
     stir: () => controls.stir(),
@@ -268,15 +274,17 @@
       settle();
     });
     void detail.open(rec.program_id, facts);
-    if (!ready) return;
     // 指のときは最初から全画面 (観るために置いてある画面)。画面の幅では決めない (幅で決めると狭いウィンドウの PC まで全画面になる)
-    if (window.matchMedia("(pointer: coarse)").matches) fullscreen.enter();
-    // 15 秒おきは再生している間だけ。閉じ際はいつも送る
-    const stopResuming = keepResuming((leaving) => {
-      if (leaving || player.playing) remember(leaving);
-    });
+    if (ready && window.matchMedia("(pointer: coarse)").matches)
+      fullscreen.enter();
+    // 15 秒おきは再生している間だけ。閉じ際はいつも送る。観るものが無い録画でも、上で始めた覆いの外し忘れ止めは下で止める
+    const stopResuming = ready
+      ? keepResuming((leaving) => {
+          if (leaving || player.playing) remember(leaving);
+        })
+      : null;
     return () => {
-      stopResuming();
+      stopResuming?.();
       deleting.fire();
       skipNote.close();
       dataReceive.close();
@@ -344,6 +352,17 @@
       if ((payload as { recordingId?: unknown }).recordingId === rec.id)
         void loadChapters();
     },
+    eew: (payload) => eew.receive(payload),
+  });
+
+  /**
+   * **緊急地震速報** (`eew-alert.svelte.ts`。docs/watch.md の「緊急地震速報」)。切り替えるときはページを読み直さない `goto` で
+   * ライブへ移る。観た位置は出ていくときに送る (`keepResuming`) ので、「元に戻す」でそこから観られる
+   */
+  const eew = eewScreen({
+    watching: () => null,
+    here: () => ({ path: `watch/${rec.id}` }),
+    tune: (serviceId) => void goto(resolve(`live?service=${serviceId}`)),
   });
 
   /** CM 飛ばしのオン/オフ。いま CM の中にいればその場で飛ぶ (「CM が始まったから押した」がいちばん多い) */
@@ -660,6 +679,7 @@
               ontimeupdate={player.events.timeupdate}
               onseeked={player.events.seeked}
               onsuspend={player.events.suspend}
+              onloadstart={player.events.loadstart}
               onloadedmetadata={player.events.loadedmetadata}
               onvolumechange={player.events.volumechange}
               onerror={player.events.error}
@@ -759,8 +779,14 @@
           右端の縦の列は観る流れの外の操作 (上から閉じる・切り抜き・コメントの一覧・削除。理由は `ControlBar`)。
           削除はいちばん下 (指が触れても 2 回押しで確かめる)。データ放送 (d) は ⚙ の中
         -->
-        <ControlBar side shown={controls.shown} testid="watch-side">
+        <ControlBar
+          side
+          shown={controls.shown || eewActive()}
+          testid="watch-side"
+        >
           <CloseLink testid="watch-close" />
+          <!-- 緊急地震速報の「元に戻す」と「警報を閉じる」(文を出している間だけ) -->
+          <EewButtons undo={eew.undo} prefix="watch" />
           <ControlButton
             icon={shooter.saved ? CHECK : CAMERA}
             label="この場面を切り抜く"
@@ -932,6 +958,10 @@
             -->
             <StageTail
               prefix="watch"
+              dataSaver={{
+                on: player.dataSaver,
+                toggle: player.toggleDataSaver,
+              }}
               {volume}
               fold={[
                 muteRow(SOUND_OFF, player.muted, player.toggleMute),
@@ -1016,6 +1046,8 @@
 
       <!-- 映像の上の通知は舞台の列に積む (`PlayerStage` の `notes`)。何も出さずに途中から始めたり飛んだりすると壊れて見える -->
       {#snippet notes()}
+        <!-- 緊急地震速報の文。列の先頭 -->
+        <EewNote />
         {#if dataNote !== ""}
           <StageNote testid="watch-data-note">{dataNote}</StageNote>
         {/if}

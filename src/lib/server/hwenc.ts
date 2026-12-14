@@ -13,8 +13,6 @@ import {
   HW_CODECS,
   HW_KIND_LABEL,
   HW_KINDS,
-  type HwAllow,
-  hwAllowed,
   type HwCodec,
   type HwKind,
 } from "../hw";
@@ -27,8 +25,8 @@ import { run } from "./stream";
  * `ffmpeg -encoders` に載っているかでは「動くか」は分からないので、`HW_DEVICES`
  * (既定 `/dev/dri/renderD*`) に当たるデバイスを全部探し、**デバイスごとに** VA-API で
  * 3 つのコーデックを `nullsrc` で実際に 1 コマエンコードして確かめる。結果は
- * 設定の「エンコード」に出て、使えるものは自動で使う (コーデックごとのエンコーダ。`settings().hwAllow` (録画)・`liveHwAllow` (ライブ) と
- * 突き合わせるのは `hwChain`)。**Linux では Intel も VA-API だけで、QSV は使わない。** QSV は VA-API の上に
+ * 設定の「エンコード」に出る。どれを使うかは、測った結果と設定 `hwChoice` (録画)・`liveHwChoice` (ライブ) で決める
+ * (`encode-choice.ts`)。**Linux では Intel も VA-API だけで、QSV は使わない。** QSV は VA-API の上に
  * かぶさる層で速さは同じ。QSV にしか無い先読みなどは使っておらず、Tiger Lake より前の世代では
  * QSV のランタイムが動かない (docs/encode.md「QSV を使わない理由」)。
  *
@@ -46,7 +44,7 @@ import { run } from "./stream";
  * Intel は QSV (libvpl)、AMD は AMF。**Linux の Intel で QSV を使わない理由は、Windows には当てはまらない**
  * (Windows の Intel の GPU で使えるエンコーダは QSV だけ。docs/encode.md「Windows でエンコードする」)。
  *
- * **Mac は VideoToolbox だけ** (`probeMac`)。Apple Silicon のメディアエンジンは 1 つの方式 (`videotoolbox`) で、
+ * **Mac は VideoToolbox だけ** (`probeMac`)。ハードウェアのエンコーダ (Apple Silicon のメディアエンジン、Intel の Mac は Intel の GPU か T2) は 1 つの方式 (`videotoolbox`) で、
  * 番号もデバイスファイルも無い。H.264 と H.265 を 1 コマずつ試す (VideoToolbox に AV1 のエンコーダは無い。
  * docs/encode.md「Mac でエンコードする」)。
  *
@@ -59,11 +57,11 @@ import { run } from "./stream";
  * (デバイスを指定する引数が無い)。通ったものが無ければ行を作らない (カメラなど、エンコーダでない `/dev/video*` しか無い機械のため。
  * docs/encode.md「V4L2 M2M でエンコードする」)。
  *
- * **H.265 (`hevc`) は GPU でだけエンコードする。** 試しのエンコードは AV1・H.264 と同じく方式ごとに 1 コマ試す。
- * ソフトウェアのエンコーダは無いので、ライブはライブのエンコーダが GPU のときだけ H.265 を出す (`live.liveHevc`)。
- * 追っかけ・その場の変換は H.265 を出さない (回線に合わせて段を下げるときは、GPU があれば出す。`live.rungCodec`)。
+ * **録画の H.265 (`hevc`) は GPU でだけエンコードする。** 試しのエンコードは AV1・H.264 と同じく方式ごとに 1 コマ試す。
+ * 録画はソフトウェアのエンコーダを使わない。ライブは、GPU に載るか、ソフトウェアの x265 で流せると測ったときだけ H.265 を出す (`live.liveHevc`)。
+ * 追っかけ・その場の変換は段 0 で H.265 を出さない (回線に合わせて段を下げるときは、GPU かソフトウェアで出せれば出す。`live.rungCodec`)。
  *
- * **ライブ・追っかけ・その場の変換は、録画と別の設定で GPU に載る** (`liveHw`。設定 `liveHwAllow`)。
+ * **ライブ・追っかけ・その場の変換は、録画と別の設定で GPU に載る** (`liveHw`。設定 `liveHwChoice`)。
  * 録画とライブで使う GPU を分けられ、エンコーダをソフトウェアにすれば CPU に戻る。
  * 全体の話は docs/encode.md「GPU でエンコードする」
  */
@@ -164,7 +162,7 @@ export function hwEncode(): HwEncode {
 
 /**
  * **このコーデックを GPU でエンコードするときに試す方式、順に。** 使える (試しのエンコードが通った)
- * かつ設定で外していない (`allow`) もの。空ならソフトウェアだけ。
+ * もの。`devices` は使ってよいデバイスに絞って渡す (`encode-choice.ts`)。空ならソフトウェアだけ。
  *
  * **デバイスは `turn` で回す。** GPU が 2 枚あって両方が同じコーデックをエンコードできるなら、
  * 1 本エンコードするごとに先頭を入れ替えて、2 本並べてエンコードするとき片方に寄らないようにする。
@@ -172,17 +170,14 @@ export function hwEncode(): HwEncode {
  */
 export function hwChain(
   codec: HwCodec,
-  allow: HwAllow,
   turn = 0,
-  devices = state.devices,
+  devices: readonly HwDevice[] = state.devices,
 ): HwWay[] {
   const perDevice = devices
     .map((device) =>
-      HW_KINDS.filter(
-        (kind) =>
-          device[kind].includes(codec) &&
-          hwAllowed(allow, device.path, kind, codec),
-      ).map((kind) => wayOf(device, kind, codec)),
+      HW_KINDS.filter((kind) => device[kind].includes(codec)).map((kind) =>
+        wayOf(device, kind, codec),
+      ),
     )
     .filter((ways) => ways.length > 0);
   if (perDevice.length === 0) return [];
@@ -577,7 +572,7 @@ interface Picture {
 /**
  * 大きさが分からないとき。**放送でいちばん重い 1080 の 60 コマ**。小さい映像に多めに渡しても
  * AVBR が静かな場面で量を下げるだけで、足りないよりよい。ライブとその場の変換もこれ
- * (映像が来る前に引数を決めるので大きさを知らない)
+ * (映像が来る前に引数を決めるので大きさが分からない)
  */
 const LARGEST: Picture = { height: 1080, smooth: true };
 
@@ -694,6 +689,12 @@ function qsvDevice(way: HwWay): string[] {
 const QSV_NAME = "qs";
 
 /**
+ * デコードから QSV のライブで、表示の縦横比を 16:9 にするフィルタ (`liveHwArgs` の「`full`」)。
+ * `mpeg2_qsv` が SAR をコマに付けないので、ここで付ける
+ */
+const QSV_SAR = "setsar=16*h/(9*w)";
+
+/**
  * AMF のデバイスを開ける引数。AMF のエンコーダは、開いてある Direct3D 11 のデバイスを使う
  * (ffmpeg が `-init_hw_device` で開いたデバイスを、エンコーダが対応する型から選ぶ)。アダプタの番号は `HwWay.gpu`
  */
@@ -800,18 +801,17 @@ export interface LiveHw {
 /**
  * **ライブをどの GPU でエンコードするか。** 無ければ null (ソフトウェア)。
  *
- * 録画と同じ `hwChain` で、印はライブの印 (`liveHwAllow`。呼ぶ側の `live.pickLiveHw` が渡す) を使う。そのうえで
+ * 録画と同じ `hwChain` で、デバイスは呼ぶ側 (`live.pickLiveHw`) がライブの選び方で絞って渡す (`encode-choice.liveDevices`)。そのうえで
  * **デコードから GPU で通せる方式 (`HwDevice.full`) があれば先に採る。** エンコードするところだけ GPU に
  * 移しても、CPU に残るデコード・bwdif・nv12 への変換で非力な機材は 3 本目が間に合わない
  * (issue #417 の実測: Celeron J4125 で 3 本同時、エンコードするだけ GPU 0.76x / 全部 GPU 1.2x)
  */
 export function liveHw(
   codec: HwCodec,
-  allow: HwAllow,
   turn = 0,
-  devices = state.devices,
+  devices: readonly HwDevice[] = state.devices,
 ): LiveHw | null {
-  const chain = hwChain(codec, allow, turn, devices);
+  const chain = hwChain(codec, turn, devices);
   const full = chain.find(
     (way) =>
       (way.kind === "vaapi" || way.kind === "qsv") &&
@@ -870,7 +870,7 @@ export function liveHw(
  * 別のストリーム)。インタレ解除の映像は bwdif と少し変わる (Arc A310 で
  * bwdif との XPSNR が 47 dB。docs/encode.md の実測の表)。
  *
- * **QSV (Windows) も同じ形にする。** 違うのは 2 つ。
+ * **QSV (Windows) も同じ形にする。** 違うのは 3 つ。
  *
  * - **デコーダを名指しする** (`-c:v mpeg2_qsv`)。QSV のデコードは `-hwaccel qsv` だけでは選ばれない。
  *   名指しするのは MPEG-2 だけで足りる。デコードから GPU に載せるのは MPEG-2 の局だけ (4K の局の HEVC は
@@ -880,6 +880,17 @@ export function liveHw(
  *   (`w=-1:h=<段の高さ>`。幅は縦横比から決まる)。`advanced` は動きを見てフィールドを補う方式で、
  *   `deinterlace_vaapi` の既定 (ドライバが持ついちばん良い方式) が Intel の GPU で選ぶものと同じ。
  *   Arc A310 では、`deinterlace_vaapi` と同じ映像を出した (bwdif との XPSNR がどちらも 47.06 dB)
+ * - **最後に `setsar=16*h/(9*w)` を付ける** (`QSV_SAR`)。`mpeg2_qsv` は画素の縦横比 (SAR) をコマに付けない (FFmpeg の qsvdec.c は
+ *   `sample_aspect_ratio` に何も書かない)。ffmpeg は入力の解析で読んだ SAR で補うが、ライブは `-probesize` を削ってあり、
+ *   補われないことがある。地上波の 1440x1080 (SAR 4:3) が SAR 無しのままエンコードされ、4:3 で表示された (issue #3440)。
+ *   Arc A310 (Linux の QSV) で地上波を GOP の途中から 6 か所読むと、先頭の 100 KB にシーケンスヘッダが無かった 4 か所で SAR 1:1 (DAR 4:3) になり、
+ *   これを付けると 6 か所とも SAR 4:3 (DAR 16:9) になった (段を下げた 960x720 も同じ)。
+ *   VA-API はデコーダが FFmpeg の mpeg2video なので、SAR はコマに付いて `scale_vaapi` まで通る
+ *
+ *   ISDB の HD (1440x1080・1920x1080) はいつも 16:9 なので、表示の縦横比を 16:9 と決め、SAR を (16/9) ÷ (幅/高さ) にする
+ *   (1440x1080 は 4:3、1920x1080 は 1:1、縮めた 960x720 は 4:3)。`setsar` は SAR を書き換えるだけでフレームに触らないので、
+ *   GPU のフレームのまま通る。`setdar=16/9` でないのは、組んでいるフィルタが `setsar` だけのため (Dockerfile の `--enable-filter`)。
+ *   SD (720x480) の局も 16:9 として扱う。4:3 の SD の放送は横に伸びて表示される
  *
  * `filter` は「デコードのあとに通すもの全部」。`full` でなければインタレ解除は含まないので、
  * 呼ぶ側が CPU の bwdif を前に足す
@@ -961,6 +972,8 @@ export function liveHwArgs(
         cap === null
           ? `vpp_qsv=deinterlace=advanced:rate=${half ? "frame" : "field"}`
           : `vpp_qsv=deinterlace=advanced:rate=frame:w=-1:h=${cap.height}`,
+        // mpeg2_qsv は画素の縦横比を出さない。16:9 で表示させる (下の「`full`」)
+        QSV_SAR,
       ],
       encoder,
     };
@@ -1090,13 +1103,18 @@ interface RungCap {
  * - `rate` … ドライバにそのレート制御が無い (i965・Mesa の ICQ)
  * - `l1` … B フレームを L1 の参照にできない (Mesa の radeonsi。`-b_depth 1` で試し直す)
  * - `failed` … それ以外で落ちた
+ * - `noAdapter` … 指定した Direct3D 11 のアダプタの番号が無く、ffmpeg が既定のアダプタで開いた (`missingAdapter`)。
+ *   通っていても使わない
  */
-type Trial = "ok" | "missing" | "rate" | "l1" | "failed";
+type Trial = "ok" | "missing" | "rate" | "l1" | "failed" | "noAdapter";
 
 /** 1 本だけ試しにエンコードして、通ったかを返す (`trial`) */
 async function tryEncode(args: string[], label: string): Promise<boolean> {
   return (await trial(args, label)) === "ok";
 }
+
+/** GPU の試しのエンコード 1 本に待つ上限 (ms)。ドライバが固まっても起動が止まらないように */
+const HW_PROBE_TIMEOUT = 20_000;
 
 /**
  * 1 本だけ試しにエンコードする。**時間で切る。** ドライバが固まって返ってこないとき
@@ -1109,7 +1127,7 @@ async function tryEncode(args: string[], label: string): Promise<boolean> {
  * `Last message repeated` を出させないため。
  *
  * **決まった理由で使えないもの (`missing`・`rate`・`l1`) は警告にしない。** GPU の世代で決まっていて、
- * 起動のたびに同じ警告が出るだけになるため
+ * 起動のたびに同じ警告が出るだけになるため。無いアダプタの番号 (`noAdapter`) も同じく警告にしない
  */
 async function trial(args: string[], label: string): Promise<Trial> {
   const result = await run(
@@ -1123,8 +1141,15 @@ async function trial(args: string[], label: string): Promise<Trial> {
       "null",
       "-",
     ],
-    { timeoutMs: config.hwProbeTimeout, stderr: true },
+    { timeoutMs: HW_PROBE_TIMEOUT, stderr: true },
   );
+  const absent = missingAdapter(result.stderr);
+  if (absent !== null) {
+    console.log(
+      `[hwenc] ${label} は使いません。Direct3D 11 のアダプタ ${absent} 番が無く、ffmpeg が既定のアダプタで開いたためです`,
+    );
+    return "noAdapter";
+  }
   if (result.code === 0) return "ok";
   const log = readTrialLog(result.stderr);
   const driver = log.driver === null ? "" : ` (ドライバ: ${log.driver})`;
@@ -1180,6 +1205,39 @@ const VAAPI_RATE = /Driver does not support (\S+|any) RC mode/;
  * 機械で決まっているので、起動のたびに警告しない
  */
 const V4L2_NONE = /Could not find a valid device/;
+
+/**
+ * **番号を指定して Direct3D 11 のデバイスを開いたときの FFmpeg の行** (hwcontext_d3d11va.c の `d3d11va_device_create`)。
+ * 番号があればいつも `Selecting d3d11va adapter <番号>` (verbose) を出し、`IDXGIFactory2_EnumAdapters` でその番号の
+ * アダプタを取れたときだけ `Using device <ベンダー>:<デバイス> (<名前>).` (info) を出す
+ */
+const D3D11_SELECT = /Selecting d3d11va adapter (\d+)/;
+const D3D11_USING = /Using device [0-9a-f]{4}:[0-9a-f]{4} /i;
+
+/**
+ * **指定した Direct3D 11 のアダプタの番号が無かったか** (QSV の `child_device`・AMF の `d3d11va=…:<番号>`)。無ければその番号、
+ * あった・番号を指定していないときは null。`trial` の標準エラー (`-v repeat+level+verbose`) から読む。
+ *
+ * FFmpeg は、番号のアダプタを `EnumAdapters` で取れないと黙って `D3D11CreateDevice` に既定のハードウェアのアダプタを開かせる。
+ * そのため GPU が 1 枚の機械でも、無い番号 (N100 で 2 番・3 番) の試しのエンコードが 0 番と同じ GPU で通り、
+ * 同じ GPU が `qsv0`・`qsv2`・`qsv3` の 3 行に出て、その場の変換の本数を 3 倍に数えていた (#3615)。
+ * 番号を選んだ行の数が、アダプタを取れた行より多ければ、無い番号だったと読む。
+ * 同じ型の GPU を 2 枚挿したときは、どちらの番号もアダプタを取れるので、2 行のまま残る。
+ * 行の形が変わって `Selecting …` が出ないときは、外さずに今までどおり使う
+ */
+export function missingAdapter(stderr: string): number | null {
+  let selected: number | null = null;
+  let selects = 0;
+  let uses = 0;
+  for (const line of stderr.split(/\r?\n/)) {
+    const select = D3D11_SELECT.exec(line);
+    if (select !== null) {
+      selects++;
+      selected = Number(select[1]);
+    } else if (D3D11_USING.test(line)) uses++;
+  }
+  return selected !== null && selects > uses ? selected : null;
+}
 
 /** B フレームを L1 の参照にできないドライバのエラー (Mesa の radeonsi。`-b_depth 2` で落ちる。#3376) */
 const VAAPI_L1 = /B-frame as L1 reference not supported/;
@@ -1415,7 +1473,7 @@ async function probeOnce(): Promise<HwEncode> {
 
 /**
  * **Mac は VideoToolbox で H.264 と H.265 を 1 コマずつ試す。** 行は `videotoolbox` の 1 つだけ
- * (Apple Silicon のメディアエンジンは VideoToolbox が選ぶので、番号もデバイスファイルも無い)。
+ * (ハードウェアのエンコーダは VideoToolbox が選ぶので、番号もデバイスファイルも無い)。
  * どちらも落ちれば (ハードウェアのエンコーダが見えない) 行は 0 になり、ソフトウェアでエンコードする (Windows と同じ)
  */
 async function probeMac(): Promise<HwDevice[]> {
@@ -1470,6 +1528,8 @@ const WINDOWS_GPUS = 4;
  * - NVENC は番号がつながっている (0 のあとは 1) ので、落ちた番号で止める。
  *   QSV・AMF は Direct3D 11 のアダプタの番号で、Intel でも AMD でもないアダプタ (NVIDIA・ソフトウェア) が先頭にあることがあるので、
  *   落ちても `WINDOWS_GPUS` 番まで試す
+ * - **QSV・AMF は、無いアダプタの番号を外す** (`missingAdapter`)。FFmpeg は無い番号を既定のアダプタで開くので、
+ *   試しのエンコードが通るかだけで見ると、GPU が 1 枚でも同じ GPU が番号の数だけ行に出る (#3615)
  * - **AMF は高画質の指定で落ちたら、古い世代向けの指定でもう一度試す** (`hwArgs` の説明)。通ったらそのコーデックに
  *   印を付け (`HwDevice.amfTranscoding`)、録画もその指定でエンコードする。NVENC は同じ仕組みに乗せない。
  *   NVENC はドライバが FFmpeg の求める API のバージョンを持たなければどの指定でも開けず、指定を替えても通らない
@@ -1522,7 +1582,10 @@ async function tryOn(
   codec: HwCodec,
 ): Promise<boolean> {
   const way: HwWay = { device: device.path, kind, gpu: device.gpu ?? 0 };
-  if (await tryWay(way, codec)) return true;
+  const first = await tryWayFor(way, codec);
+  if (first === "ok") return true;
+  // 無いアダプタの番号は、指定を替えても同じ既定のアダプタで開くだけなので試し直さない
+  if (first === "noAdapter") return false;
   if (kind === "qsv") {
     if (!(await tryWay({ ...way, qsvSystem: true }, codec))) return false;
     console.log(
@@ -1706,7 +1769,7 @@ async function probeFull(devices: HwDevice[]): Promise<void> {
         "mpegts",
         sample,
       ],
-      { timeoutMs: config.hwProbeTimeout },
+      { timeoutMs: HW_PROBE_TIMEOUT },
     );
     if (made.code !== 0) {
       console.warn(

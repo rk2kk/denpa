@@ -2,7 +2,7 @@
   /**
    * **一覧の下の細い 1 行** (サイドバーの無いスマホの形だけ。下のタブのすぐ上に浮かぶ)。絞り込みのチップ (件数付き。1 回押せば絞れる。
    * 横に流せる) と、見てほしいこと (競合・失敗・録り逃し・CM の判定) のうち件数のあるものを注意の色のチップで。
-   * 右の「⋯」に状態 (エンコード・空き。押せない先頭) と表示の切り替え。
+   * 右の「⋯」に状態 (保存先・エンコード・空き。押せない先頭) と表示の切り替え。
    * 広い形では同じものをサイドバー (`HomeAside`) に置き、この行は出さない
    */
   import Ellipsis from "~icons/lucide/ellipsis";
@@ -16,8 +16,15 @@
   import HomeState from "./HomeState.svelte";
   import ViewList from "./ViewList.svelte";
 
-  let { filter, setFilter, counts, capacity, encoding, ...view }: HomeControls =
-    $props();
+  let {
+    filter,
+    setFilter,
+    counts,
+    capacity,
+    storage,
+    encoding,
+    ...view
+  }: HomeControls = $props();
 
   let viewOpen = $state(false);
   /** 見てほしいことのチップ (`shownAttention`) */
@@ -86,9 +93,9 @@
       </button>
     {/snippet}
     <!-- 状態は押せない先頭 (サイドバーの無い幅でも読めるように) -->
-    {#if encoding.length > 0 || capacity !== null}
+    {#if encoding.length > 0 || capacity !== null || storage !== null}
       <div class="menu-head">
-        <HomeState {encoding} {capacity} where="menu" />
+        <HomeState {encoding} {capacity} {storage} where="menu" />
       </div>
     {/if}
     <ViewList {...view} done={() => (viewOpen = false)} />

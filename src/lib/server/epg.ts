@@ -1,4 +1,5 @@
 import type { EitEvent } from "@danything/arib/eit";
+import { G_GUIDE_COMPONENT_ID } from "@danything/arib/psi";
 import {
   and,
   type AnyColumn,
@@ -38,7 +39,9 @@ import { pruneReception, unreceivableChannels } from "./reception";
 import { applyRules } from "./rules";
 import { resolveConflicts } from "./scheduler";
 import {
+  DIGITAL_DATA,
   HELD_STATES,
+  hiddenService,
   importedService,
   programs,
   recordings,
@@ -61,13 +64,13 @@ export function currentServices() {
 }
 
 /**
- * **番組表・ライブ・検索・テレビのアプリに出す局。** いまの一覧にある局 (`currentServices`) のうち、世帯で隠していないもの (`services.hidden`)。
+ * **番組表・ライブ・検索・テレビのアプリに出す局。** いまの一覧にある局 (`currentServices`) のうち、隠していないもの (`schema.hiddenService`)。
  *
  * 番組表とロゴの取得、受信の設定の表、ルールの判定は `currentServices` のまま (隠した局も取得する)。
  * 局を名指ししたルールは隠した局でも予約を立て、戻したときにはすぐ番組表がある
  */
 export function shownServices() {
-  return and(currentServices(), eq(services.hidden, false));
+  return and(currentServices(), not(hiddenService()));
 }
 
 /**
@@ -76,7 +79,8 @@ export function shownServices() {
  * **同じ放送局のサブチャンネル (`subchannels.mainOf` で同じ本チャンネル) も一緒に書き換える。** 本チャンネルだけ隠すと、
  * 残ったサブのうちサービス ID のいちばん若い局が本チャンネルになり、分割放送でない時間もずっと並ぶ。
  * 束ねる局を見るのは、受信の設定の表に並ぶ局 (いまの一覧にある局と、全部のエージェントで受信できない局)。
- * 予約と録画には触らない。ルールは当て直す (局を名指ししていないルールは隠した局に当てない。`rules.missOf` の `hidden`)
+ * 予約と録画には触らない。ルールは当て直す (局を名指ししていないルールは隠した局に当てない。`rules.missOf` の `hidden`)。
+ * **戻したことも false として残す。** Gガイドの局 (`services.gguide`) を戻したあと、番組表を取得し直しても隠し直さない (`schema.hiddenService`)
  *
  * @returns 書き換えた局の id。表に無い局なら空
  */
@@ -144,7 +148,7 @@ export function unlistType(type: ChannelType): number {
  * 番組表に出す局の数を種別ごとに。番組表のタブ (`#lib/types.ts` の `guideTabs`) と、局が無いときの案内に使う (`#lib/channel-notice.ts`)。
  * 局が 1 つも無い種別は入らない。番組表を読めない局 (EIT がスクランブルされた SKY の局など) は番組表に出ないので数えない (`services.epg_readable`)
  *
- * @param hidden 隠した局 (`services.hidden`) も数えるか。タブは数えない (全部隠した種別のタブは出さない)。
+ * @param hidden 隠した局 (`schema.hiddenService`) も数えるか。タブは数えない (全部隠した種別のタブは出さない)。
  *   局が無いときの案内は数える (隠しただけで「スキャンしてください」と言わない)
  */
 export function serviceCounts(hidden = false): Record<string, number> {
@@ -212,7 +216,7 @@ export const SERVICE_ORDER =
   "remote_control_key IS NULL, remote_control_key, service_id";
 /** 種別ごとの順 (SQL)。地上波 → BS → CS → CATV → SKY (`ALL_CHANNEL_TYPES` の順。`typeRank` と同じ)。テレビの切り替えもこの順 */
 export const SERVICE_TYPE_ORDER = `CASE type ${ALL_CHANNEL_TYPES.map((type, rank) => `WHEN '${type}' THEN ${rank}`).join(" ")} ELSE ${ALL_CHANNEL_TYPES.length} END`;
-/** 地上波 → BS → CS → CATV → SKY を JS で並べるときのキー。知らない種別は後ろ */
+/** 地上波 → BS → CS → CATV → SKY を JS で並べるときのキー。`ALL_CHANNEL_TYPES` に無い種別は後ろ */
 export function typeRank(type: string): number {
   const at = (ALL_CHANNEL_TYPES as readonly string[]).indexOf(type);
   return at === -1 ? ALL_CHANNEL_TYPES.length : at;
@@ -261,7 +265,7 @@ const ENDED_NAME = /^[\s\-－]*$/u;
  * 分割放送をしていない間は名前の無い枠が並ぶ)。
  *
  * 局は種別で絞らない (ライブ画面も全種別をまとめて扱っている)。
- * 外すのは、ライブ画面も外している隠した局 (`services.hidden`)・復号できない局 (`services.decodable`)・チャンネルの分からない局
+ * 外すのは、ライブ画面も外している隠した局 (`schema.hiddenService`)・復号できない局 (`services.decodable`)・チャンネルの分からない局
  * (どのエージェントの控えにも無い。エージェントを消した直後など) だけ
  *
  * **出す画面ごとに書かない。** 番組表と検索で別々に書いていると、片方だけ
@@ -510,6 +514,65 @@ export function widenServices(
 }
 
 /**
+ * **データ放送の局が Gガイドの局かを書く** (`services.gguide`)。番組表を取得するときに読んだ PMT から (`epg-collect.ts`・`data-services.ts`)。
+ *
+ * Gガイドの局は、PMT のデータの ES に Gガイドの data_component_id (0x000A) を持つ。BML の ES も持つので、BML の有無では見分けられない
+ * (docs/data.md に本番で確かめた表がある)。局名やサービス ID では決めない。
+ * 書くのはデータ放送の局 (`service_type` 192) だけで、**一度 true にした局は false で上書きしない**。
+ * 決まった結果が初めて・変わったときだけ 1 行出力する (チャンネル名・service_id・data_component_id の値だけ。放送の中身は出さない)
+ *
+ * @param found PMT を読めた局 (service_id → data_component_id の並び)。PMT が来なかった局は入れない (決めない)
+ * @returns 書き換えた局の数
+ */
+export function markGGuide(
+  label: string,
+  networkId: number,
+  /** 読んだチャンネルの種別。CATV の局はアンテナの局と ID が違う (`tuner.serviceKey`) */
+  type: ChannelType,
+  found: ReadonlyMap<number, readonly number[]>,
+): number {
+  let changed = 0;
+  const hex = (value: number) =>
+    `0x${value.toString(16).toUpperCase().padStart(4, "0")}`;
+  orm().transaction((tx) => {
+    for (const [serviceId, ids] of found) {
+      const id = serviceKey(networkId, serviceId, type);
+      const row = tx
+        .select({
+          service_type: services.service_type,
+          gguide: services.gguide,
+          hidden: services.hidden,
+        })
+        .from(services)
+        .where(eq(services.id, id))
+        .get();
+      if (row === undefined || row.service_type !== DIGITAL_DATA) continue;
+      const gguide = ids.includes(G_GUIDE_COMPONENT_ID);
+      if (row.gguide === true || row.gguide === gguide) continue;
+      tx.update(services).set({ gguide }).where(eq(services.id, id)).run();
+      changed++;
+      if (!gguide)
+        console.log(
+          `[epg] ${label}: データ放送の局 ${serviceId} は Gガイドではありません (data_component_id ${ids.length === 0 ? "なし" : ids.map(hex).join("・")})`,
+        );
+      else if (row.hidden === null)
+        console.log(
+          `[epg] ${label}: データ放送の局 ${serviceId} は Gガイド (data_component_id ${hex(G_GUIDE_COMPONENT_ID)}) なので、はじめから非表示にします`,
+        );
+      else
+        console.log(
+          `[epg] ${label}: データ放送の局 ${serviceId} は Gガイド (data_component_id ${hex(G_GUIDE_COMPONENT_ID)}) です。人が選んだ表示はそのままにします`,
+        );
+    }
+  });
+  if (changed > 0) {
+    emit("services");
+    emit("programs");
+  }
+  return changed;
+}
+
+/**
  * その局の持ち物 (番組表と、**まだ始めていない**予約) を片付ける。
  *
  * 片付ける場面が 2 つある (もう選局できない局と、取り込まない局を落としたとき) ので 1 か所にまとめてある。
@@ -541,6 +604,9 @@ function clearBelongings(
   return { programs: removed, reservations: canceled };
 }
 
+/** 局を見かけなくなってから番組表と予約を片付けるまで (ms)。1 回の欠けでは片付けない */
+export const SERVICE_FORGET_AFTER = 30 * 60_000;
+
 /**
  * 選局できなくなった局の持ち物を片付ける。
  *
@@ -560,7 +626,7 @@ function clearBelongings(
  * 1 回あっただけで、まだ現役の局の予約が**まとめて取り消される** (実機で 44 件)。
  *
  * 見かけた局には毎回 `updated_at` を入れているので、**そこから見かけていない
- * 時間が測れる**。それが `serviceForgetAfter` を超えた局だけ片付ける。
+ * 時間が測れる**。それが `SERVICE_FORGET_AFTER` を超えた局だけ片付ける。
  * エージェントが一時的に止まっただけなら、戻ってきた時点で数え直しになる。
  */
 function forgetMissing(at: number, seen: Set<number>): number {
@@ -575,7 +641,7 @@ function forgetMissing(at: number, seen: Set<number>): number {
     .filter(
       (service) =>
         !seen.has(service.id) &&
-        at - service.updated_at >= config.serviceForgetAfter,
+        at - service.updated_at >= SERVICE_FORGET_AFTER,
     );
   if (stale.length === 0) return 0;
 
@@ -903,7 +969,7 @@ export function followOnAir(
       (event.name !== "" && row.name !== event.name)
     );
   });
-  // 知らない局 (チャンネル設定に無い) のぶんは書かれない。書けなければ知らせない
+  // 局の表に無い局 (チャンネル設定に無い) のぶんは書かれない。書けなければ知らせない
   if (!differs || savePrograms([...events], { type, onAir: true }) === 0)
     return false;
   emit("programs");
@@ -952,6 +1018,11 @@ function syncReservationTimes(): number {
           inArray(reservations.state, HELD_STATES),
           // 録り始めた予約は動かさない。延長への追従は録画の行のほうでやる
           isNull(reservations.started_at),
+          /*
+           * **録っている間に放送時刻が動いて移した予約 (`retimed_at`) は、もう終わった時刻へは戻さない。**
+           * ほかの TS から読んだ古い番組表が元の時刻のまま届くことがあり、戻すとスケジューラが録り逃しにする
+           */
+          or(isNull(reservations.retimed_at), gt(programs.end_at, now())),
           or(
             ne(reservations.start_at, programs.start_at),
             ne(reservations.end_at, programs.end_at),

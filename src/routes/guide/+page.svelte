@@ -38,6 +38,7 @@
   } from "#lib/format.js";
   import { cellRows, placeRows } from "#lib/guide-cell.js";
   import { skeletonMask } from "#lib/guide-skeleton.js";
+  import { keepPlace } from "#lib/keep-place.js";
   import { minuteClock } from "#lib/minute-clock.svelte.js";
   import { PHONE_FORM } from "#lib/phone-form.js";
   import { reload } from "#lib/reload.svelte.js";
@@ -329,7 +330,7 @@
   }
 
   /**
-   * 予約・取消に失敗した番組。理由はこの番組の詳細の中にだけ出す
+   * 予約・取消に失敗した番組。理由はこの番組の詳細にだけ出す
    * (`form` は次に送るまで残るので、閉じて別のマスを開くと前の番組の理由が出ていた)
    */
   let failedFor = $state<number | null>(null);
@@ -432,16 +433,18 @@
    * 種別や日を選び直しても表の枠は作り直さないので、縦位置 (時刻) はそのまま残る
    */
   let scrolledBox: HTMLElement | null = null;
+  /** 戻ってきたときに映す位置 (下の `keepPlace`)。開き直したときは null */
+  let returned: { left: number; top: number } | null = null;
   $effect(() => {
     if (grid === null || nowMark === null || scrolledBox === grid) return;
     scrolledBox = grid;
 
     const target = grid;
     const mark = nowMark;
-    // 開いたときは滑らせず、その場に置く (箱は `scroll-behavior: smooth`。`scrollGrid`)
+    // 開いたときは滑らせず、その場に置く (箱は `scroll-behavior: smooth`。`scrollGrid`)。戻ってきたときは離れる前の位置 (`returned`)
     const place = () => {
       target.scrollTo({
-        top: Math.max(0, nowTop(target, mark)),
+        ...(returned ?? { top: Math.max(0, nowTop(target, mark)) }),
         behavior: "instant",
       });
     };
@@ -455,6 +458,31 @@
     };
     requestAnimationFrame(settle);
   });
+
+  /*
+   * **戻ってきたら、離れる前に見ていた所 (縦と横) を映す** (`#lib/keep-place.ts`)。履歴で戻ったときと、
+   * 読み込み直したとき。同じ日・同じ種別の表のときだけで、開き直したとき (タブ・リンク) は上の「いま」のまま。
+   * 戻すのは開いたときの「いま」への位置合わせより後に来ることがあるので、位置合わせが続いていればそれも戻す先に合わせる
+   */
+  keepPlace<{ type: string; start: number; left: number; top: number }>(
+    "guide",
+    {
+      capture: () =>
+        grid === null
+          ? null
+          : {
+              type: data.type,
+              start: data.start,
+              left: grid.scrollLeft,
+              top: grid.scrollTop,
+            },
+      restore: (kept) => {
+        if (kept.type !== data.type || kept.start !== data.start) return;
+        returned = { left: kept.left, top: kept.top };
+        grid?.scrollTo({ ...returned, behavior: "instant" });
+      },
+    },
+  );
 
   const hourMarks = $derived(
     Array.from({ length: data.hours }, (_, i) => ({
@@ -635,11 +663,16 @@
    * 同じ画面のまま中身だけ入れ替わるので、DOM は使い回され、横スクロールの
    * 位置がそのまま残る。地上波で右のほうを見ていたあと BS を開くと、
    * 局の並びは別物なのに同じ位置から始まり、左端の局が隠れていた。
-   * 縦 (時刻) はどの種別でも同じ意味なので、そのままにする
+   * 縦 (時刻) はどの種別でも同じ意味なので、そのままにする。
+   * **種別が変わったときだけ戻す。** 予約・取消のあとや画面に戻ったときの読み直しでも `data` は差し替わるので、
+   * 種別を比べずに戻していた頃は、右のほうの局で予約すると左端へ戻っていた
    */
+  let typeShown: string | null = null;
   $effect(() => {
-    data.type;
-    grid?.scrollTo({ left: 0, behavior: "instant" });
+    const type = data.type;
+    if (typeShown !== null && typeShown !== type)
+      untrack(() => grid)?.scrollTo({ left: 0, behavior: "instant" });
+    typeShown = type;
   });
 
   /*
@@ -967,7 +1000,7 @@
     <!-- まだ何も無いので見せる画面にする (`.glow`。docs/design.md 8 章)。読み込めなかったとき (下) は平らのまま -->
     <div class="empty-state glow" data-testid="empty-grid">
       {#if data.typeHidden}
-        <!-- 局はあるが、全部隠している (`services.hidden`)。スキャンし直しても戻らないので、戻す場所へ案内する -->
+        <!-- 局はあるが、全部隠している (`schema.hiddenService`)。スキャンし直しても戻らないので、戻す場所へ案内する -->
         <p class="bold">{typeWord}の局をすべて非表示にしています</p>
         <p class="small muted">設定の「チャンネル」で再表示できます</p>
         <div class="actions">
@@ -1799,7 +1832,7 @@
    * 覆いは地の色の上に重ねる背景の 1 枚目 (`background-image`)。字は読めたまま、面だけが沈む。
    *
    * **マスに描く層を作らない** (`position`・`isolation`・`opacity` を持たせない。覆いを `::before` にしない)。
-   * 層はマスの数だけ増え、ブラウザがその画面の上の一点を調べるたび (指の下の要素探し、
+   * 層はマスの数だけ増え、ブラウザが画面上の一点を調べるたび (指の下の要素探し、
    * Chrome が描くついでに画面の真ん中を見る処理) に全部をたどる。番組表から別の画面へのリンクを押すと、
    * SvelteKit は 1 回描いてから移り始めるので、その 1 回が重いぶん移り始めが遅れていた
    * (作り物の 7,000 マスで、画面の一点を調べるのに 23ms → 1.5ms)。

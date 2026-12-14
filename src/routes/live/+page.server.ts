@@ -155,11 +155,12 @@ export function load(event) {
     kept,
     viewing.indoor,
     viewing.liveCodecs,
+    viewing.uhdCodecs,
   );
 
   /*
    * 繋いでくる前にエンコードし始める (`live.warm`。WebSocket が繋がるまでの 160ms を ffmpeg の立ち上がりと重ねる)。
-   * 形式は選択と開いた名前から決めたもの (`viewing.warmFormat`)。自動なら家の中は放送のまま、外は AV1 で、GPU で AV1 をエンコードできなければ H.265 か H.264。
+   * 形式は選択と開いた名前から決めたもの (`viewing.warmFormat`)。自動なら家の中は放送のまま、外はその場でエンコードできる並びの先頭 (GPU に載るものが先)。
    * 画面が別の形式をリクエストしたら、そのリクエストがチューナーを使えた時点で閉じる (`live.dropWarm`)。誰も来なければ 8 秒で閉じる
    */
   if (start !== null)
@@ -191,10 +192,12 @@ export function load(event) {
     choice: kept.choice,
     /** 開いた名前が家の中か (`#lib/host.ts` の `indoorHost`)。「自動」の形式を画面が決めるのに使う */
     indoor: viewing.indoor,
-    /** ライブで H.265 を出せるか (ライブのエンコーダが GPU のときだけ。`viewing.viewingOptions`) */
+    /** ライブで H.265 を出せるか (GPU に載るか、ソフトウェアで段 0 を流せるとき。`viewing.viewingOptions`) */
     hevc: viewing.hevc,
     /** その場でエンコードできるコーデック (`viewing.viewingOptions`)。コーデックのメニューに並べる 1 つを画面が選ぶ */
     liveCodecs: viewing.liveCodecs,
+    /** 4K の局でその場でエンコードできるコーデック (`viewing.viewingOptions`)。4K の局では `liveCodecs` の代わりに使う */
+    uhdCodecs: viewing.uhdCodecs,
     postalCode: current.postalCode,
     prefecture: current.prefecture,
     bmlNetwork: current.bmlNetwork,

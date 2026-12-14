@@ -19,7 +19,7 @@ import {
  *
  * **既定はオンで、設定で切れます。** 切れば denpa のサーバは外へ出ません。
  * 危ないのは繋ぎ先ではなく**繋ぐ範囲**なので、内側を向いたアドレスを断ることを
- * ここで固定します — 通ってしまうと、denpa が宅内を覗く道具になります。
+ * ここで固定します。通ってしまうと、denpa が宅内を覗く道具になります。
  *
  * 設定を切り替えるテストはこのファイルにまとめる (同じ組の 36-bml と並んで流れるので、
  * 双方向のオン/オフで答えが変わるテストを向こうに置かない)。
@@ -136,7 +136,7 @@ test.describe("データ放送の双方向", () => {
       expect(res.status(), url).toBe(502);
     }
 
-    // **別の仕組みへ逃がす経路は塞ぐ** (http は通す — 放送がそう作られている)
+    // **別の仕組みへ逃がす経路は塞ぐ** (http は通す。放送がそう作られている)
     const file = await request.get(
       "/api/bml/proxy?url=file%3A%2F%2F%2Fetc%2Fpasswd",
     );
@@ -145,9 +145,9 @@ test.describe("データ放送の双方向", () => {
     /*
      * **送るほうも同じ枠で見る。**
      *
-     * 応募・投票の窓口だが、放送のアプリはここへ投げてみて「繋がって
+     * 応募・投票の窓口だが、放送のアプリはここへ送ってみて「繋がって
      * いるか」を決めることがある (NHK がそう)。だからといって内側へ
-     * 投げてよいことにはならない
+     * 送ってよいことにはならない
      */
     for (const url of ["https://127.0.0.1/", "http://192.168.1.1/"]) {
       const res = await request.post(
@@ -269,6 +269,11 @@ test.describe("データ放送の双方向", () => {
     xhr.responseType = 'json';
     await new Promise(function (done) { xhr.onload = done; xhr.onerror = done; xhr.send(); });
     out.xhr = xhr.response && xhr.response.v;
+    // on* が例外を投げても、本物の XHR と同じく loadend まで届く
+    var thrown = new XMLHttpRequest();
+    thrown.open('GET', 'api/data.json');
+    thrown.onreadystatechange = function () { throw new Error('app'); };
+    out.thrown = await new Promise(function (done) { thrown.onloadend = function () { done(thrown.readyState); }; thrown.send(); });
     // 受信機を名乗り、データ放送の Greg と NVRAM を使える (NHK のアプリが当てにする)
     out.ua = navigator.userAgent.indexOf('Hybridcast/') >= 0;
     // キーの番号は素の名前でも読める (NHK のアプリは case VK_LEFT: と書く)
@@ -376,6 +381,7 @@ test.describe("データ放送の双方向", () => {
       fetch: "relayed",
       denpa: "refused",
       xhr: "relayed",
+      thrown: 4,
       ua: true,
       vk: true,
       style: true,

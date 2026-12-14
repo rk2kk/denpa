@@ -13,7 +13,7 @@ namespace Denpa.Agent;
 /// <para>
 /// 揃っていないときは、位置 i と i + 188 の両方が決めた同期バイトなら i をパケットの先頭とみなし、そうでなければ 1 バイト進める
 /// (飛ばしたバイトは <see cref="Skipped"/>)。揃ったあとも 188 バイトごとに確かめる。先頭が決めた値でなくても、188 バイト先が決めた値なら
-/// 知らない同期バイトのパケットとして 1 つ捨て (<see cref="Unknown"/>)、188 バイト先も違えば揃いが外れたとみなして揃え直す (<see cref="Lost"/>)。
+/// 未知の同期バイトのパケットとして 1 つ捨て (<see cref="Unknown"/>)、188 バイト先も違えば揃いが外れたとみなして揃え直す (<see cref="Lost"/>)。
 /// TS の中身にたまたま同じ値が並ぶと 1 パケットぶん誤って揃うことがあるが、次のパケットで確かめたときに外れて揃え直す。
 /// </para>
 ///
@@ -29,6 +29,7 @@ internal sealed class It930xTsDemux
     private readonly int[] _input = new int[256];
     private readonly It930xTsOutput?[] _outputs;
     private readonly long[] _packets;
+    private readonly long[] _nulls;
     private readonly It930xTsOutput?[] _targets;
     private byte[] _store = new byte[It930xBridge.TsRequestSize + 2 * PacketSize];
     private int _used;
@@ -50,6 +51,7 @@ internal sealed class It930xTsDemux
         }
         _outputs = new It930xTsOutput?[syncBytes.Count];
         _packets = new long[syncBytes.Count];
+        _nulls = new long[syncBytes.Count];
         _targets = new It930xTsOutput?[syncBytes.Count];
     }
 
@@ -59,10 +61,13 @@ internal sealed class It930xTsDemux
     /// <summary>入力 <paramref name="input"/> に分けたパケットの数。<see cref="Push"/> と別のスレッドから読む</summary>
     public long PacketsOf(int input) => Volatile.Read(ref _packets[input]);
 
+    /// <summary>入力 <paramref name="input"/> に分けたパケットのうち、NULL パケット (PID 0x1FFF。transport_error_indicator が 0 のもの) の数</summary>
+    public long NullsOf(int input) => Volatile.Read(ref _nulls[input]);
+
     /// <summary>揃っていない間に飛ばしたバイトの数。EP からのバイト列が 188 バイトの並びから外れたときに増える。原因は USB の取りこぼしか、ブリッジの問題</summary>
     public long Skipped { get; private set; }
 
-    /// <summary>揃っている間に来た、知らない同期バイトのパケットの数 (捨てた)</summary>
+    /// <summary>揃っている間に来た、未知の同期バイトのパケットの数 (捨てた)</summary>
     public long Unknown { get; private set; }
 
     /// <summary>揃いが外れて揃え直した回数</summary>
@@ -98,6 +103,8 @@ internal sealed class It930xTsDemux
                 {
                     _store[at] = 0x47;
                     _packets[input]++;
+                    // NULL パケット (PID 0x1FFF) を数える。transport_error_indicator が 1 のパケットは、PID が崩れていることがあるので数えない
+                    if ((_store[at + 1] & 0x9F) == 0x1F && _store[at + 2] == 0xFF) _nulls[input]++;
                     if (targets[input] is { } output)
                     {
                         output.Write(_store.AsSpan(at, PacketSize));
@@ -106,7 +113,7 @@ internal sealed class It930xTsDemux
                     at += PacketSize;
                     continue;
                 }
-                // 先頭が決めた値でない。188 バイト先を見て、知らない値のパケットか、揃いが外れたかを決める
+                // 先頭が決めた値でない。188 バイト先を見て、未知の値のパケットか、揃いが外れたかを決める
                 if (left <= PacketSize) break;
                 if (_input[_store[at + PacketSize]] >= 0)
                 {

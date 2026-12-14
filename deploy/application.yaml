@@ -52,8 +52,8 @@ spec:
         # **入れ替えの合図。** CI が「そのイメージの中身を最後に変えたコミット」を書く。
         # 手で触らない
         imageMarks:
-          denpa: sha-4f51681774bd
-          agent: sha-4f81b19df647
+          denpa: sha-30e4beb74620
+          agent: sha-82056163a9c0
 
         denpa:
           # LAN から来たときだけ何も聞かずに通す (docs/auth.md)
@@ -68,13 +68,16 @@ spec:
           pwaNames: dp.doany.io=denpa,dp.l.doany.io=denpa 宅内
           # OIDC。中身は SopsSecret (deploy/secrets.sops.yaml) が作る Secret
           oidcSecretName: denpa-oidc
-          # **メモリの上限は 8Gi。** ノードは 32 GB で、Forgejo の CI (dind 10Gi) と CI 以外の実使用 (約 10 GiB) と足して収める
-          # (danything/gitops の docs/decisions.md「メモリを 32GB に合わせる」)。平常は 100Mi ほど (2026-11-20)。
-          # ENCODE_CONCURRENCY は既定の 2 のまま。数えるのはジョブではなく ffmpeg の本数で、nice 19 で走る (docs/encode.md)。
-          # GPU (Arc A310) でエンコードするので、ffmpeg 1 本のメモリは小さい。2 本のままでも上限に届かないと見た
+          # M2TS → AV1 は ffmpeg が処理する。録画後エンコードとその場の変換の本数は、測った値と
+          # この上限の半分から denpa が決める (docs/encode.md「同時に動かす本数」)。GPU のエンコードが失敗してソフトウェアに切り替えたときと、同時に動く本数の
+          # ピークを考慮し、64GB ノードで 20Gi まで許す。request は scheduler 用の余裕を確保。
+          # 平常は約 100Mi (2026-11-20)。ffmpeg の実測では 7.4GB TS の処理中 RSS 1.07GB。
           resources:
+            requests:
+              cpu: 500m
+              memory: 4Gi
             limits:
-              memory: 8Gi
+              memory: 20Gi
 
         agent:
           # エージェントと組む合言葉。SopsSecret (deploy/pair.sops.yaml) が作る Secret を使う。

@@ -13,7 +13,7 @@
  */
 
 import { decodeAribText } from "./aribtext.js";
-import { concatBytes, u16 } from "./bytes.js";
+import { bcdDigits, concatBytes, u16 } from "./bytes.js";
 
 export const PACKET = 188;
 export const SYNC = 0x47;
@@ -423,6 +423,37 @@ export function* pmtStreams(
   }
 }
 
+/** データ符号化方式記述子 (STD-B10 第 2 部 6.2.20)。PMT の ES に付き、先頭 2 バイトが data_component_id */
+export const DESC_DATA_COMPONENT = 0xfd;
+
+/**
+ * Gガイド (EPG データ) の data_component_id (STD-B10 第 2 部 付録 J 表 J-1)。
+ * BML (地上波 0x000C・0x000D、BS 0x0007、CS 0x000B) とは別の値で、Gガイドの局はこの ES と BML の ES を両方持つ
+ */
+export const G_GUIDE_COMPONENT_ID = 0x000a;
+
+/**
+ * PMT の ES に付いたデータ符号化方式記述子の data_component_id を、PMT の順に重なりなしで並べる。
+ * 記述子の無い ES (映像・音声など) は数に入れない。中身 (BML か、Gガイドか) の見分けは呼ぶ側が値で決める
+ */
+export function pmtDataComponentIds(section: Uint8Array): number[] {
+  const ids: number[] = [];
+  for (const [, , info] of pmtStreams(section))
+    for (const [tag, data] of descriptors(info))
+      if (tag === DESC_DATA_COMPONENT && data.length >= 2) {
+        const id = u16(data, 0);
+        if (!ids.includes(id)) ids.push(id);
+      }
+  return ids;
+}
+
+/** PAT の transport_stream_id。PAT でなければ null */
+export function patTransportStreamId(section: Uint8Array): number | null {
+  return section[0] === TABLE_PAT && section.length >= 5
+    ? u16(section, 3)
+    : null;
+}
+
 /** PAT から `サービスID → PMT の PID`。サービス 0 は NIT なので飛ばす */
 export function parsePat(section: Uint8Array): Map<number, number> {
   const programs = new Map<number, number>();
@@ -561,16 +592,6 @@ export interface NetworkTransport extends TransportInfo {
    * 載せていなければ空
    */
   partialReception: number[];
-}
-
-/** BCD の桁を左から `digits` 桁ぶん読んで、10 進の整数にする */
-function bcdDigits(data: Uint8Array, at: number, digits: number): number {
-  let value = 0;
-  for (let i = 0; i < digits; i++) {
-    const byte = data[at + (i >> 1)] ?? 0;
-    value = value * 10 + ((i & 1) === 0 ? byte >> 4 : byte & 0x0f);
-  }
-  return value;
 }
 
 /**

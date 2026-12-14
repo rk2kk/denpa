@@ -32,9 +32,12 @@ services:
     stop_grace_period: 6h5m
     # チューナーとカードリーダーに触るため。PX-Q3U4・PX-S1UD・CECH-ZD1 J などの USB の機材は
     # ホストにドライバを入れず、/dev/bus/usb が見えればエージェントが扱う (docs/tuners.md「要るもの」)。
-    # **privileged にはしない。** 要るのは USB と DVB のデバイスだけ
+    # **privileged にはしない。** 要るのは USB と DVB のデバイスと、IT930x の受信で CPU の復帰遅延を抑える
+    # /dev/cpu_dma_latency だけ (docs/tuner-it930x.md「CPU の復帰遅延」)。次の行は、ホストにそのデバイスがあるときに
+    # install.sh がコメントを外す。手で置くときは、あれば外す (無いのに外すとコンテナが起動しない)
+    # devices: ["/dev/cpu_dma_latency:/dev/cpu_dma_latency:rw"]
     # USB (189) と DVB (212) の文字デバイスを開いてよい。**挿し直しで増えるノードも。**
-    # `devices:` だけだと起こした時点のノードしか開けず、挿し直すと再起動まで使えない
+    # USB と DVB のノードを `devices:` で 1 つずつ渡すだけだと、起こした時点のノードしか開けず、挿し直すと再起動まで使えない
     device_cgroup_rules:
       - "c 189:* rmw"
       - "c 212:* rmw"
@@ -95,8 +98,8 @@ services:
       - denpa-library:/media/encoded
     ports:
       - "3000:3000"
-    # GPU でエンコードするならデバイスを渡す。見えれば起動時に見つけて使い、無ければソフトウェアでエンコードする。
-    # ホストに無いデバイスを書くと起動できないので、使うものの行だけ残す:
+    # GPU でエンコードするならデバイスを渡す。見えれば起動時に見つけ、測った結果で GPU とソフトウェアから選ぶ。
+    # ホストに無いデバイスを書くと起動できないので、使うものの行だけ残す。
     # Intel・AMD は /dev/dri (docs/encode.md「GPU でエンコードする」)、Rockchip (RK3588 / RK3588S) は
     # BSP カーネルの上で /dev/mpp_service と /dev/dma_heap (docs/encode.md「Rockchip (RK3588) でエンコードする」)、
     # Raspberry Pi 4 などはエンコーダの /dev/videoN (docs/encode.md「V4L2 M2M でエンコードする」。番号は v4l2-ctl --list-devices で見る)
@@ -106,7 +109,7 @@ services:
     #     - /dev/dma_heap:/dev/dma_heap
     #     - /dev/video11:/dev/video11
     # NVIDIA は devices ではなく、ホストに NVIDIA Container Toolkit を入れて GPU を予約する
-    # (docs/encode.md「NVIDIA でエンコードする」。ドライバのライブラリと /dev/nvidia0 などは Toolkit が差し込む):
+    # (docs/encode.md「NVIDIA でエンコードする」。ドライバのライブラリと /dev/nvidia0 などは Toolkit が差し込む)。
     # deploy:
     #   resources:
     #     reservations:

@@ -1,4 +1,5 @@
 using System.Text.RegularExpressions;
+using TUnit.Assertions.Enums;
 
 namespace Denpa.Agent.Tests;
 
@@ -39,8 +40,12 @@ public partial class It930xConcurrencyTests
         public void Sleep(int ms)
         {
             Interlocked.Add(ref _now, ms);
+            OnSleep?.Invoke();
             Thread.Yield();
         }
+
+        /// <summary>待つたびに呼ぶ (テストが割り込みの機会を作る)</summary>
+        public Action? OnSleep { get; set; }
     }
 
     private static It930xTuner Tuner(FakeIt930x usb, string port, SharedClock clock, int receiver) =>
@@ -150,6 +155,12 @@ public partial class It930xConcurrencyTests
     {
         await Task.Yield();
         var (usb, _, _) = Fake();
+        /*
+         * どの受信機も TS を流す。パケットが 1 つも届かないと、機材は NULL パケットを落とせているかを判定できず、別のスレッドで受信機の Signal を呼んでロックを読む
+         * (It930xDevice.CheckLocked)。時計はほかの受信機の待ちでも進むので、判定は選局の途中でも終わる。
+         * その Signal がチューナーのロックを持っている間にテストが Signal を呼ぶと null が返り、ロックしていないとみなして時々落ちていた
+         */
+        usb.TsSource = AllInputs();
         var clock = new SharedClock();
         var tuners = Pe.Receivers.Select(receiver => Tuner(usb, "11-1", clock, receiver.Index)).ToArray();
         try
@@ -185,6 +196,8 @@ public partial class It930xConcurrencyTests
         for (var round = 0; round < 10; round++)
         {
             var (usb, _, _) = Fake();
+            // 上のテストと同じ理由で TS を流し、受信機の Signal を読むのをテストだけにする
+            usb.TsSource = AllInputs();
             var clock = new SharedClock();
             var port = $"11-2-{round}";
             var tuners = Pe.Receivers.Select(receiver => Tuner(usb, port, clock, receiver.Index)).ToArray();
@@ -338,9 +351,13 @@ public partial class It930xConcurrencyTests
         {
             foreach (var tuner in tuners) tuner.Dispose();
         }
-        // 最後の受信機を捨てて閉じるときに、入力を全部閉じて EP 0x84 をリセットする (DRV_ResetRxPort)。そのあと読み出しを止める
+        // 最後の受信機の TS を止めるときに入力だけを閉じ (EP 0x84 はリセットしない)、機材を閉じるときに、もう一度入力を全部閉じて EP 0x84 をリセットする (DRV_ResetRxPort)。そのあと読み出しを止める
         var after = RouteWrites(usb, 0).SkipWhile(line => line != "W DA5A=1F").Skip(1).ToList();
-        await Assert.That(after).IsEquivalentTo(new[] { "W DA4C=00", "W DA4D=00", "W DA4E=00", "W DA4F=00", "W DA50=00", "W DA1D=01", "W DA1D=00" });
+        await Assert.That(after).IsEquivalentTo(new[]
+        {
+            "W DA4C=00", "W DA4D=00", "W DA4E=00", "W DA4F=00", "W DA50=00",
+            "W DA4C=00", "W DA4D=00", "W DA4E=00", "W DA4F=00", "W DA50=00", "W DA1D=01", "W DA1D=00",
+        });
         await Assert.That(usb.Log.IndexOf("TS 閉じる")).IsGreaterThan(usb.Log.LastIndexOf("W DA1D=00"));
     }
 
@@ -427,7 +444,7 @@ public partial class It930xConcurrencyTests
         var device = It930xDevice.Acquire("11-13", () => (usb, Pe), _ => { }, () => 0, () => It930xFirmware.Code);
         try
         {
-            device.Frontend(0);
+            It930xDeviceTests.Stream(device, 0);
             int from;
             lock (usb.Log) from = usb.Log.Count;
             // 転送要求を取り消したあとの、0xDA1D を読む最初のコマンドに応答しない
@@ -473,7 +490,7 @@ public partial class It930xConcurrencyTests
         var device = It930xDevice.Acquire("11-16", () => (usb, Pe), _ => { }, () => 0, () => It930xFirmware.Code);
         try
         {
-            device.Frontend(0);
+            It930xDeviceTests.Stream(device, 0);
             int from;
             lock (usb.Log) from = usb.Log.Count;
             stuck.Set();
@@ -689,6 +706,359 @@ public partial class It930xConcurrencyTests
         {
             device.Release();
             It930xDevice.CloseIfIdle("11-7", TimeSpan.Zero);
+        }
+    }
+}
+
+public partial class It930xConcurrencyTests
+{
+    // ---------------------------------------------------------------------
+    // スリープからの復帰 (#3522)。ファームウェアが止まった機材を、並べて選局している受信機が開き直す
+    // ---------------------------------------------------------------------
+
+    /// <summary>PX-MLT5PE の偽の受信機につなぐポート。開くたびに新しい偽のブリッジを返す</summary>
+    private static FakeIt930xPort Port() => new((1, new FakeCxdBus(0x6C, 0x64)), (3, new FakeCxdBus(0x65, 0x6C, 0x64)));
+
+    private static It930xTuner Tuner(FakeIt930xPort port, string name, SharedClock clock, int receiver) =>
+        new($"test {receiver}", receiver,
+            () => It930xDevice.Acquire(name, () => (port.Open(), Pe), clock.Sleep, () => clock.Now, () => It930xFirmware.Code),
+            () => It930xDevice.CloseIfIdle(name, TimeSpan.Zero));
+
+    /// <summary>
+    /// **ファームウェアが止まった機材で、2 つの受信機がそろって選局に失敗しても、開き直すのは 1 回で、どちらも開き直した機材で選局する。**
+    /// ファームウェアを確かめるのは 1 つずつで、あとの受信機は前の結果を使う
+    /// </summary>
+    [Test]
+    public async Task ファームウェアが止まった機材で_2_つの受信機がそろって失敗しても開き直すのは_1_回()
+    {
+        await Task.Yield();
+        var port = Port();
+        var clock = new SharedClock();
+        var tuners = new[] { Tuner(port, "11-40", clock, 0), Tuner(port, "11-40", clock, 1) };
+        try
+        {
+            foreach (var tuner in tuners) tuner.Tune(ChannelTable.Parse("T27")!);
+            var old = port.Last;
+            int opened;
+            lock (old.Log) opened = old.Log.Count;
+            old.PowerLoss();
+            var errors = Together(tuners.Length, index => tuners[index].Tune(ChannelTable.Parse("T22")!));
+            await Assert.That(errors.Select(error => error.ToString())).IsEmpty();
+            await Assert.That(tuners.All(tuner => tuner.Tuned)).IsTrue();
+            await Assert.That(port.Opens).IsEqualTo(2);
+            await Assert.That(tuners[0].Device).IsSameReferenceAs(tuners[1].Device);
+            List<string> log;
+            lock (old.Log) log = [.. old.Log.Skip(opened)];
+            // ファームウェアを確かめた QUERYINFO は 1 回
+            await Assert.That(log.Count(line => line == "QUERYINFO")).IsEqualTo(1);
+            await Assert.That(old.Disposed).IsTrue();
+        }
+        finally
+        {
+            foreach (var tuner in tuners) tuner.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// **選局の途中で、ほかの受信機が開き直すために機材を閉じたら、開き直した機材で 1 回だけ選局し直す。**
+    /// 止めるために閉じたとき (「止めるので…」の失敗のまま返す) と分ける
+    /// </summary>
+    [Test]
+    public async Task 選局の途中でほかの受信機が開き直すために閉じたら_開き直した機材で選局し直す()
+    {
+        await Task.Yield();
+        var port = Port();
+        var clock = new SharedClock();
+        var reopening = Tuner(port, "11-41", clock, 0);
+        var tuning = Tuner(port, "11-41", clock, 1);
+        try
+        {
+            reopening.Tune(ChannelTable.Parse("T27")!);
+            tuning.Tune(ChannelTable.Parse("T27")!);
+            var old = reopening.Device!;
+            Exception? failure = null;
+            var armed = 1;
+            var testThread = Thread.CurrentThread;
+            // 受信機 1 がロックを待っている間に (テストのスレッドで最初の待ち。地上波の選局でロックを確かめる間の待ちは、バスとブリッジのロックを持たない)、ファームウェアが止まり、受信機 0 が止まっていると確かめて開き直す
+            clock.OnSleep = () =>
+            {
+                if (Thread.CurrentThread != testThread || Interlocked.Exchange(ref armed, 0) != 1) return;
+                port.Last.PowerLoss();
+                var other = new Thread(() =>
+                {
+                    try
+                    {
+                        reopening.Tune(ChannelTable.Parse("T22")!);
+                    }
+                    catch (Exception error)
+                    {
+                        failure = error;
+                    }
+                })
+                { IsBackground = true };
+                other.Start();
+                if (!other.Join(Stuck)) throw new TimeoutException("開き直す選局が終わりません");
+            };
+            tuning.Tune(ChannelTable.Parse("T22")!);
+            clock.OnSleep = null;
+            await Assert.That(armed).IsEqualTo(0);
+            await Assert.That(failure).IsNull();
+            await Assert.That(old.Lost).IsTrue();
+            await Assert.That(old.Closed).IsTrue();
+            await Assert.That(tuning.Tuned).IsTrue();
+            await Assert.That(reopening.Tuned).IsTrue();
+            await Assert.That(tuning.Device).IsSameReferenceAs(reopening.Device);
+            await Assert.That(port.Opens).IsEqualTo(2);
+        }
+        finally
+        {
+            clock.OnSleep = null;
+            reopening.Dispose();
+            tuning.Dispose();
+        }
+    }
+
+    /// <summary>入力を全部閉じるだけの書き込み (It930xBridge.CloseTsInputs。EP 0x84 はリセットしない)</summary>
+    private static readonly string[] InputsShut = ["W DA4C=00", "W DA4D=00", "W DA4E=00", "W DA4F=00", "W DA50=00"];
+
+    /// <summary>使う入力を全部開ける書き込み (It930xBridge.EnableTsInputs)</summary>
+    private static readonly string[] InputsOpened = ["W DA4C=01", "W DA4D=01", "W DA4E=01", "W DA4F=01", "W DA50=01", "W DA5A=1F"];
+
+    /// <summary>この機材の記録の行</summary>
+    private static List<string> Lines(string port) =>
+        [.. Log.Recent.Snapshot().Select(line => line.Text).Where(text => text.Contains($"{Pe.Name} {port}]", StringComparison.Ordinal))];
+
+    /// <summary>
+    /// **使い終えた受信機の TS を止めると (流している受信機が無くなると)、入力だけを閉じる。** EP 0x84 のリセットも転送要求の取り消しもせず、機材を閉じたときの記録も出さない。
+    /// 流し直すときは入力を開けるだけで、バッファを捨てる読み出しも転送要求の出し直しもしない (#3522)
+    /// </summary>
+    [Test]
+    public async Task 使い終えた受信機の_TS_を止めると入力だけを閉じ_流し直すときは開け直すだけ()
+    {
+        await Task.Yield();
+        var (usb, _, _) = Fake();
+        usb.TsSource = AllInputs();
+        var tuner = Tuner(usb, "11-50", new SharedClock(), 0);
+        try
+        {
+            tuner.Tune(ChannelTable.Parse("T27")!);
+            var device = tuner.Device!;
+            int from;
+            lock (usb.Log) from = usb.Log.Count;
+            tuner.Pause();
+            await Assert.That(RouteWrites(usb, from)).IsEquivalentTo(InputsShut, CollectionOrdering.Matching);
+            List<string> log;
+            lock (usb.Log) log = [.. usb.Log.Skip(from)];
+            await Assert.That(log).DoesNotContain("TS 閉じる");
+            await Assert.That(device.Faulted).IsFalse();
+            // 出口は付けたままなので、同じチャンネルは選局し直さずに使い回せる
+            await Assert.That(tuner.Tuned).IsTrue();
+            await Assert.That(Lines("11-50").Any(text => text.Contains("TS の入力を閉じました"))).IsFalse();
+            // もう一度止めても書かない
+            tuner.Pause();
+            await Assert.That(RouteWrites(usb, from).Count).IsEqualTo(InputsShut.Length);
+
+            lock (usb.Log) from = usb.Log.Count;
+            tuner.Resume();
+            await Assert.That(RouteWrites(usb, from)).IsEquivalentTo(InputsOpened, CollectionOrdering.Matching);
+            lock (usb.Log) log = [.. usb.Log.Skip(from)];
+            await Assert.That(log.Where(line => line.StartsWith("TS ", StringComparison.Ordinal))).IsEmpty();
+            await Assert.That(Flowing(tuner)).IsTrue();
+        }
+        finally
+        {
+            tuner.Dispose();
+        }
+        // 機材を閉じるときは、いつもどおり入力を閉じて EP 0x84 をリセットし、記録を出す
+        await Assert.That(Lines("11-50").Any(text => text.Contains("TS の入力を閉じました"))).IsTrue();
+    }
+
+    /// <summary>**入力を閉じるのは、流している受信機が無くなったときだけ。** 1 つでも流していれば書かない。止めた受信機を捨てるときも同じ</summary>
+    [Test]
+    public async Task 入力を閉じるのは流している受信機が無くなったときだけ()
+    {
+        await Task.Yield();
+        var (usb, _, _) = Fake();
+        usb.TsSource = AllInputs();
+        var clock = new SharedClock();
+        var first = Tuner(usb, "11-51", clock, 0);
+        var second = Tuner(usb, "11-51", clock, 1);
+        try
+        {
+            first.Tune(ChannelTable.Parse("T27")!);
+            second.Tune(ChannelTable.Parse("T22")!);
+            int from;
+            lock (usb.Log) from = usb.Log.Count;
+            first.Pause();
+            await Assert.That(RouteWrites(usb, from)).IsEmpty();
+            await Assert.That(Flowing(second)).IsTrue();
+            second.Pause();
+            await Assert.That(RouteWrites(usb, from)).IsEquivalentTo(InputsShut, CollectionOrdering.Matching);
+
+            lock (usb.Log) from = usb.Log.Count;
+            first.Resume();
+            second.Resume();
+            await Assert.That(RouteWrites(usb, from)).IsEquivalentTo(InputsOpened, CollectionOrdering.Matching);
+
+            // 止めている受信機があっても、流している最後の受信機を捨てれば閉じる
+            lock (usb.Log) from = usb.Log.Count;
+            second.Pause();
+            await Assert.That(RouteWrites(usb, from)).IsEmpty();
+            first.Dispose();
+            await Assert.That(RouteWrites(usb, from)).IsEquivalentTo(InputsShut, CollectionOrdering.Matching);
+            await Assert.That(second.Device!.Closed).IsFalse();
+        }
+        finally
+        {
+            first.Dispose();
+            second.Dispose();
+        }
+    }
+
+    /// <summary>**受信をやり直したあとに入力を開け直すのは、流している受信機があるときだけ**</summary>
+    [Test]
+    public async Task 流している受信機が無ければ_受信をやり直しても入力を開けない()
+    {
+        await Task.Yield();
+        var (usb, _, _) = Fake();
+        usb.TsSource = AllInputs();
+        var tuner = Tuner(usb, "11-52", new SharedClock(), 0);
+        try
+        {
+            tuner.Tune(ChannelTable.Parse("T27")!);
+            tuner.Pause();
+            int from;
+            lock (usb.Log) from = usb.Log.Count;
+            tuner.RestartStream();
+            List<string> log;
+            lock (usb.Log) log = [.. usb.Log.Skip(from)];
+            // 受信の始めの手順はする (転送要求を出し直す) が、閉じている入力には触らない
+            await Assert.That(log).Contains($"TS {It930xBridge.TsRequestSize} {It930xBridge.TsDepth}");
+            await Assert.That(log).DoesNotContain("W DA4C=01");
+            await Assert.That(log).DoesNotContain("W DA4C=00");
+            await Assert.That(usb.Registers.GetValueOrDefault(It930xBridge.TsEnable)).IsEqualTo((byte)0);
+
+            tuner.Resume();
+            await Assert.That(usb.Registers.GetValueOrDefault(It930xBridge.TsEnable)).IsEqualTo((byte)1);
+            await Assert.That(Flowing(tuner)).IsTrue();
+        }
+        finally
+        {
+            tuner.Dispose();
+        }
+    }
+
+    /// <summary>**入力を閉じたときの溢れを読んで記録に出す** (次に溢れを読んだときに、閉じたときと比べられるように)</summary>
+    [Test]
+    public async Task 入力を閉じたときに溢れていれば記録に出す()
+    {
+        await Task.Yield();
+        var (usb, _, _) = Fake();
+        var tuner = Tuner(usb, "11-53", new SharedClock(), 0);
+        try
+        {
+            tuner.Tune(ChannelTable.Parse("T27")!);
+            usb.Registers[It930xBridge.SysBufOverflow] = 1;
+            tuner.Pause();
+            await Assert.That(Lines("11-53").Any(text => text.Contains("受信機 0 を使い終え、TS の入力を閉じたときに TS のバッファが溢れていました"))).IsTrue();
+        }
+        finally
+        {
+            tuner.Dispose();
+        }
+        // 閉じるときの行は、入力を閉じたときに読んだ溢れと比べる
+        var closing = Lines("11-53").Single(text => text.Contains("TS の入力を閉じました ("));
+        await Assert.That(closing).Contains("全体の溢れ (0xDA39) 1");
+    }
+
+    /// <summary>
+    /// **止めるときに入力を閉じられなくても、例外にせず、開けたままとみなす。** 機材を閉じるときに、もう一度閉じる
+    /// </summary>
+    [Test]
+    public async Task 止めるときに入力を閉じられなければ_機材を閉じるときに閉じ直す()
+    {
+        await Task.Yield();
+        var (usb, _, _) = Fake();
+        var tuner = Tuner(usb, "11-54", new SharedClock(), 0);
+        try
+        {
+            tuner.Tune(ChannelTable.Parse("T27")!);
+            var device = tuner.Device!;
+            // 入力を閉じる最初の書き込みに応答しない
+            usb.Silent = 1;
+            tuner.Pause();
+            await Assert.That(Lines("11-54").Any(text => text.Contains("TS の入力を閉じられませんでした"))).IsTrue();
+            // ファームウェアは動いているので、機材は使い続ける
+            await Assert.That(device.Faulted).IsFalse();
+            await Assert.That(tuner.Tuned).IsTrue();
+            // 途中まで閉じた入力を残さない。流し直すときは、開けたままとみなしていても全部開け直す
+            usb.Registers[It930xBridge.TsEnable] = 0;
+            int from;
+            lock (usb.Log) from = usb.Log.Count;
+            tuner.Resume();
+            await Assert.That(RouteWrites(usb, from)).IsEquivalentTo(InputsOpened, CollectionOrdering.Matching);
+            foreach (var receiver in Pe.Receivers)
+            {
+                await Assert.That(usb.Registers.GetValueOrDefault(It930xBridge.TsEnable + (uint)receiver.TsInput)).IsEqualTo((byte)1);
+            }
+        }
+        finally
+        {
+            tuner.Dispose();
+        }
+        await Assert.That(Lines("11-54").Any(text => text.Contains("TS の入力を閉じました ("))).IsTrue();
+        foreach (var receiver in Pe.Receivers)
+        {
+            await Assert.That(usb.Registers.GetValueOrDefault(It930xBridge.TsEnable + (uint)receiver.TsInput)).IsEqualTo((byte)0);
+        }
+    }
+
+    /// <summary>
+    /// **並べて止めたり流し直したりしても、入力が開いているのは流している受信機があるときだけ。** 受信のやり直しが重なっても同じ
+    /// </summary>
+    [Test]
+    public async Task 並べて止めたり流し直したりしても_入力が開いているのは流している受信機があるときだけ()
+    {
+        await Task.Yield();
+        var (usb, _, _) = Fake();
+        usb.TsSource = AllInputs();
+        var clock = new SharedClock();
+        var tuners = Pe.Receivers.Select(receiver => Tuner(usb, "11-55", clock, receiver.Index)).ToArray();
+        try
+        {
+            foreach (var tuner in tuners) tuner.Tune(ChannelTable.Parse("T27")!);
+            var device = tuners[0].Device!;
+            var errors = Together(tuners.Length + 1, index =>
+            {
+                if (index == tuners.Length)
+                {
+                    for (var i = 0; i < 3; i++) device.RestartStream("テスト");
+                    return;
+                }
+                var tuner = tuners[index];
+                for (var i = 0; i < 20; i++)
+                {
+                    tuner.Pause();
+                    tuner.Resume();
+                }
+                tuner.Pause();
+            });
+            await Assert.That(errors.Select(error => error.ToString())).IsEmpty();
+            await Assert.That(device.Faulted).IsFalse();
+            foreach (var receiver in Pe.Receivers)
+            {
+                await Assert.That(usb.Registers.GetValueOrDefault(It930xBridge.TsEnable + (uint)receiver.TsInput)).IsEqualTo((byte)0);
+            }
+            tuners[2].Resume();
+            foreach (var receiver in Pe.Receivers)
+            {
+                await Assert.That(usb.Registers.GetValueOrDefault(It930xBridge.TsEnable + (uint)receiver.TsInput)).IsEqualTo((byte)1);
+            }
+            await Assert.That(Flowing(tuners[2])).IsTrue();
+        }
+        finally
+        {
+            foreach (var tuner in tuners) tuner.Dispose();
         }
     }
 }

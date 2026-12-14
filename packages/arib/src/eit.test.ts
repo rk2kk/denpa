@@ -253,6 +253,53 @@ describe("EIT の解析", () => {
     expect(parsed?.events[0]?.audios[0]).not.toHaveProperty("text");
   });
 
+  test("多言語の音声で 2 つ目の言語の符号まで無い記述子は、1 つ目の言語だけ読む", () => {
+    const parsed = parseEit(
+      section([
+        event({
+          // 多言語・主音声・48 kHz。2 つ目の言語は 2 バイトで切れている
+          rawDescriptors: [
+            0xc4, 11, 0x02, 0x03, 0x10, 0x0f, 0xff, 0xce, 0x6a, 0x70, 0x6e,
+            0x65, 0x6e,
+          ],
+        }),
+      ]),
+    );
+    expect(parsed?.events[0]?.audios).toEqual([
+      {
+        componentType: 3,
+        componentTag: 0x10,
+        langs: ["jpn"],
+        samplingRate: 48000,
+        main: true,
+      },
+    ]);
+  });
+
+  test("拡張形式イベントで本文の長さまで無い項目は足さない", () => {
+    const heading = [0x3d, 0x50]; // 「出」
+    const parsed = parseEit(
+      section([
+        event({
+          // descriptor_number 0・言語 jpn・項目の長さ 3 (見出しの長さと見出しだけ)・text_length 0
+          rawDescriptors: [
+            0x4e,
+            9,
+            0x00,
+            0x6a,
+            0x70,
+            0x6e,
+            3,
+            heading.length,
+            ...heading,
+            0,
+          ],
+        }),
+      ]),
+    );
+    expect(parsed?.events[0]?.extended).toEqual({});
+  });
+
   /** 短く切れた component・audio_component は読まない。読むと「480i」や言語が空の音声が出る */
   test("短すぎる映像・音声の記述子は読まない", () => {
     const parsed = parseEit(
@@ -461,7 +508,7 @@ describe("集まり具合", () => {
    * **番号は飛ぶ。** 1 つの table_id が受け持つのは 4 日ぶんで、基本は 0x50 から、
    * 詳細は 0x58 から始まる。8 日ぶんの放送なら 0x52〜0x57 は永久に来ない。
    * 0x50 から last_table_id まで全部待っていた頃は、詳細を積んでいる局が
-   * **一度も揃わず**、上限 (`epgChannelTimeout`) まで開きっぱなしになっていた
+   * **一度も揃わず**、上限の 10 分まで開きっぱなしになっていた
    */
   test("間の使われていない表は待たない", () => {
     const progress = progressAt();
@@ -486,7 +533,7 @@ describe("集まり具合", () => {
    * **バージョンは table_id ごとに別々に振られる。** 番組表の 1 つの表は
    * table_id + 局 + TS で決まり、`version_number` はその単位で動く。
    * 局に 1 つだけ持つと、基本 (0x50〜) と詳細 (0x58〜) を行き来するたびに数えたものを
-   * 全部捨て、**揃ったと分かることが無い**。どのチャンネルも上限 (`epgChannelTimeout`) まで開いたままになる
+   * 全部捨て、**揃ったと分かることが無い**。どのチャンネルも上限の 10 分まで開いたままになる
    */
   test("別の表のバージョンが違っても、こちらの数えたものは捨てない", () => {
     const progress = progressAt();

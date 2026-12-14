@@ -13,6 +13,8 @@ export type IconShape = Component<SvelteHTMLElements["svg"]>;
 export { default as DATA } from "~icons/denpa/data";
 /** 音声を選ぶ (主・副・二か国語) */
 export { default as AUDIO } from "~icons/lucide/audio-lines";
+/** 緊急地震速報の「警報を閉じる」。音を消したベル */
+export { default as BELL_OFF } from "~icons/lucide/bell-off";
 /** 切り抜き (いまの 1 コマをサーバに保存する) */
 export { default as CAMERA } from "~icons/lucide/camera";
 export { default as CAPTION } from "~icons/lucide/captions";
@@ -37,6 +39,8 @@ export { default as SPEED } from "~icons/lucide/gauge";
 export { default as BACKGROUND } from "~icons/lucide/headphones";
 /** 中身を読む。丸に i */
 export { default as INFO } from "~icons/lucide/info";
+/** データセーバー (再生の設定の行。360p より上げない。`data-saver.ts`)。葉 */
+export { default as SAVER } from "~icons/lucide/leaf";
 /** 全画面にする / 戻す */
 export { default as EXPAND } from "~icons/lucide/maximize";
 /** 実況のコメント (再生の設定の行) */
@@ -60,6 +64,8 @@ export { default as NEXT } from "~icons/lucide/skip-forward";
 /** アンビエントモード (`AmbientGlow.svelte`)。弱い光を放つ太陽 */
 export { default as AMBIENT } from "~icons/lucide/sun-dim";
 export { default as TRASH } from "~icons/lucide/trash";
+/** 緊急地震速報の「元に戻す」(前の局・前の録画の位置へ戻る) */
+export { default as UNDO } from "~icons/lucide/undo-2";
 /** 音量のつまみ (`VolumeSlider`) の中で、半分より小さいとき */
 export { default as SOUND_LOW } from "~icons/lucide/volume-1";
 export { default as SOUND_ON } from "~icons/lucide/volume-2";

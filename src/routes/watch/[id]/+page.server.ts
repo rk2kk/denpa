@@ -3,6 +3,7 @@ import { eq, getTableColumns } from "drizzle-orm";
 
 import { parseId } from "#lib/id.js";
 import { countClips, sceneTime } from "#lib/server/clips.js";
+import { config } from "#lib/server/config.js";
 import { orm } from "#lib/server/db.js";
 import { removeRecording } from "#lib/server/files.js";
 import { recordingJikkyo } from "#lib/server/jikkyo.js";
@@ -13,6 +14,7 @@ import { recordedData } from "#lib/server/recorded-bml.js";
 import { recordingFromForm, tsHeadOf } from "#lib/server/recording.js";
 import { lastEncodeError, recordings } from "#lib/server/schema.js";
 import { settings } from "#lib/server/settings.js";
+import { reachable } from "#lib/server/storage.js";
 import { viewingOptions } from "#lib/server/viewing.js";
 import { tsPathOf } from "#lib/source.js";
 import { fromTsTime } from "#lib/ts/watch.js";
@@ -99,8 +101,27 @@ export async function load({ params, url }) {
     scene,
     /** この録画の切り抜きの数 (右の列の「この録画の切り抜き」) */
     clips: countClips({ recording: id }),
-    /** 開いた名前が家の中か (`#lib/host.ts` の `indoorHost`)。録画しか無いときの「自動」の順に効く (`ts/playback.ts` の `pickOffer`) */
+    /** 開いた名前が家の中か (`#lib/host.ts` の `indoorHost`)。変換するストリームの「自動」の順に効く (`ts/playback.ts` の `pickOffer`) */
     indoor: viewing.indoor,
+    /**
+     * その場でエンコードできるコーデック (`viewing.viewingOptions`。GPU が先)。外と互換モードで変換するストリームの「自動」を、
+     * ライブと同じくこの順に選ぶ (`ts/playback.ts` の `Realtime`)。4K の局の録画は `uhdCodecs`
+     */
+    liveCodecs: viewing.liveCodecs,
+    uhdCodecs: viewing.uhdCodecs,
+    /**
+     * 保存先に繋がっているか (`storage.reachable`) と、その場所。繋がらない間は、再生できなかったときの理由を
+     * 「保存先 (<場所>) に繋がりません」にする (`player/core-recording.svelte.ts`)。
+     * 保存先にファイルの無い録画 (元の TS の置き場にだけある録画) は、繋がっているとして渡す
+     */
+    storage: {
+      reachable:
+        (recording.library_path === null &&
+          recording.hevc_path === null &&
+          recording.alt_path === null) ||
+        reachable(),
+      path: config.encodedDir,
+    },
   };
 }
 
@@ -111,8 +132,8 @@ export const actions = {
     const recording = recordingFromForm(form);
     if (recording === undefined)
       return fail(400, { message: "録画が見つかりません" });
-    if (!removeRecording(recording, "手動削除"))
-      return fail(409, { message: "録画中は消せません" });
+    const refused = removeRecording(recording, "手動削除");
+    if (refused !== null) return fail(409, { message: refused });
     /*
      * 消したら一覧へ戻す。ここで返すと SvelteKit が `load` を回し直し、消えた録画に 410 を返して
      * 観ていた画面がエラー画面に変わる
