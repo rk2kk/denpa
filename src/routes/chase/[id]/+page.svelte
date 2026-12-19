@@ -172,9 +172,15 @@
       : Math.max(line.totalSec, recorded),
   );
   const pos = $derived(player.chasePosition);
+  /** 読み込んだ先 (秒。シークバー)。録れているところより先は無い */
+  const loaded = $derived(
+    player.chaseAhead === null
+      ? null
+      : Math.min(pos + player.chaseAhead, recorded),
+  );
 
   /**
-   * 実況のコメント (docs/watch.md の「実況のコメント」)。古いところ (10 分より前) は過去ログ API から
+   * 実況のコメント (docs/watch.md の「実況のコメント」)。古いところ (10 分より前) は過去ログ (`/api/jikkyo/kakolog`。サーバが denpa-hub から受ける) から
    * 開いたときに 1 回、その後は `KAKOLOG_REFRESH` ごとに取り足し、新しいところはライブと同じく denpa のサーバから受ける (`JikkyoFeed`)
    */
   const jikkyoOn = jikkyoSwitch();
@@ -403,6 +409,7 @@
           max={total}
           step={1}
           onseek={seekTo}
+          {loaded}
           paused={player.paused}
         />
 

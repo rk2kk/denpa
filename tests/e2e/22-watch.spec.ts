@@ -108,9 +108,50 @@ test.describe("録画を観る", () => {
     await page.getByTestId("watch-delete").click();
     await page.getByTestId("watch-delete-confirm").click();
 
-    // 消えたら一覧へ戻る。消したものの画面に留まっても見るものが無い
+    // 押したらすぐ一覧へ戻り、消すのは一覧で裏で待つ (`background-delete.svelte.ts`)。消し終われば行が消える
     await expect(page).toHaveURL(/\/$/);
     await expect(page.locator(`[data-recording-id="${id}"]`)).toHaveCount(0);
+  });
+
+  /**
+   * **断られたら、一覧に理由を出して行を戻す。** 消している間は行の「削除を確定」を回す
+   * (`background-delete.svelte.ts`)。断られる場面 (録画中・保存先に繋がっていない) は作りにくいので、返事を差し替える
+   */
+  test("観る画面で消して断られたら、一覧に理由を出す", async ({
+    page,
+    request,
+  }) => {
+    test.setTimeout(180_000);
+    const { id } = await recordOne(page, request);
+
+    await page.route("**/?/delete", async (route) => {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      await route.fulfill({
+        contentType: "application/json",
+        body: JSON.stringify({
+          type: "failure",
+          status: 409,
+          data: JSON.stringify([{ message: 1 }, "録画中は消せません"]),
+        }),
+      });
+    });
+
+    await goto(page, `/watch/${id}`);
+    await wakeControls(page, "watch-stage");
+    await page.getByTestId("watch-delete").click();
+    await page.getByTestId("watch-delete-confirm").click();
+
+    await expect(page).toHaveURL(/\/$/);
+    const row = page.locator(`[data-recording-id="${id}"]`);
+    await expect(row.getByTestId("delete-confirm")).toHaveAttribute(
+      "aria-busy",
+      "true",
+    );
+
+    await expect(
+      page.locator('.toast[data-testid^="background-delete-"]'),
+    ).toHaveText(/録画中は消せません/);
+    await expect(row.getByTestId("delete-button")).toBeVisible();
   });
 
   /**
@@ -209,6 +250,26 @@ test.describe("録画を観る", () => {
     expect(cm.played).toBe("rgb(255, 179, 0)");
     expect(cm.played).not.toBe(main.played);
     expect(cm.width).toBe("100%");
+
+    /*
+     * **読み込んだぶんは、観たぶんの続きから切れ目なく読み込んだ先まで。** 中身の無いファイルは読めないので、
+     * 200〜500 秒を読み込んだことにして `progress` を流す。CM を跨いでも部分ごとに塗り、観終えた先頭の CM には塗らない
+     */
+    await page.getByTestId("watch-video").evaluate((video) => {
+      Object.defineProperty(video, "buffered", {
+        value: { length: 1, start: () => 0, end: () => 500 },
+      });
+      video.dispatchEvent(new Event("progress"));
+    });
+    const loaded = (part: number) =>
+      parts
+        .nth(part)
+        .locator("[data-loaded]")
+        .evaluateAll((els) => els.map((el) => (el as HTMLElement).style.width));
+    await expect.poll(() => loaded(1)).toEqual(["51.28%"]);
+    expect(await loaded(0)).toEqual([]);
+    expect(await loaded(2)).toEqual(["100%"]);
+    expect(await loaded(3)).toEqual(["12.28%"]);
   });
 
   /**

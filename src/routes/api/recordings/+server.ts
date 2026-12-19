@@ -8,10 +8,13 @@ import { orm } from "#lib/server/db.js";
 import { encodedFiles } from "#lib/server/library.js";
 import { rulerOf } from "#lib/server/playback.js";
 import { recordings, services } from "#lib/server/schema.js";
+import { seriesGroup } from "#lib/server/series-heads.js";
 import { displayTitle } from "#lib/server/title.js";
 import { recordedTransport, tsPathOf } from "#lib/source.js";
 import { fromTsTime } from "#lib/ts/watch.js";
 import { hasVideo } from "#lib/types.js";
+
+import type { RequestHandler } from "./$types";
 
 /**
  * **観られる録画の一覧** (画面の外のもの向けの API。docs/api.md)。新しい順。
@@ -25,9 +28,10 @@ import { hasVideo } from "#lib/types.js";
  * (AV1 → H.265 → H.264 の順でデコードできる最初のもの、MPEG-2 をハードでデコードできる端末なら元の TS)。
  * 並びは主 → H.265 → H.264 → 元の TS で、エンコード済みは小さくなる順 (`ENCODED_ORDER`) と同じ。URL は denpa のルートからの相対。
  * `audios` は放送の音声の構成で、追っかけ (`chase?audio=<id>`) で選ぶもの。
+ * `groupKey`・`groupName` はホームの「まとめて表示」と同じ番組のまとめ (`seriesGroup`)。
  * `?limit=` と `?offset=` で区切れる (既定は全部)
  */
-export function GET({ url }) {
+export const GET: RequestHandler = ({ url }) => {
   const limit = Number(url.searchParams.get("limit") ?? NaN);
   const offset = Number(url.searchParams.get("offset") ?? 0);
   const query = orm()
@@ -111,10 +115,14 @@ export function GET({ url }) {
               },
             ]),
       ];
+      const group = seriesGroup(row.name);
       return {
         id: row.id,
         title: displayTitle(row.name),
         name: row.name,
+        // まとめる番組 (ホームの「まとめて表示」と同じ。`seriesGroup`)
+        groupKey: group.key,
+        groupName: group.name,
         serviceId: row.serviceId,
         serviceName: row.serviceName,
         startAt: row.startAt,
@@ -154,4 +162,4 @@ export function GET({ url }) {
       };
     }),
   );
-}
+};

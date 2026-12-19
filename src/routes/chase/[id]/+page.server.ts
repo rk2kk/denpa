@@ -21,7 +21,7 @@ import type { PageServerLoad } from "./$types";
  * 観るのはライブと同じプレイヤーで、サーバが再エンコードするか元の TS のまま (MPEG-2) WebSocket で運ぶ
  * (`server/live.ts` の `openChase`)。どちらにするかの決め方もライブと同じ (`#lib/live-choice.ts`)。
  */
-export const load: PageServerLoad = ({ params, url }) => {
+export const load = (({ params, url }) => {
   const id = parseId(params.id);
   if (id === null) error(404, "録画が見つかりません");
 
@@ -75,9 +75,9 @@ export const load: PageServerLoad = ({ params, url }) => {
     liveCodecs: viewing.liveCodecs,
     /** 4K の局の録画でその場でエンコードできるコーデック (`viewing.viewingOptions`)。4K の局の録画では `liveCodecs` の代わりに使う */
     uhdCodecs: viewing.uhdCodecs,
-    /** 実況のチャンネルと先頭・終わりの放送時刻。古いところは過去ログ API、新しいところは NX-Jikkyo から取る */
+    /** 実況のチャンネルと先頭・終わりの放送時刻。コメントは古いところを `/api/jikkyo/kakolog`、新しいところを `/api/jikkyo/feed` から取る (どちらも denpa のサーバが denpa-hub から受ける。`#lib/jikkyo/feed.svelte.ts`) */
     jikkyo: recordingJikkyo(rec),
     /** 元の TS の先頭の放送時刻 (unix ms。観る画面と同じ `tsHeadOf`)。年越しのカウントダウン (季節の演出) が再生位置に足す */
     head: tsHeadOf(rec),
   };
-};
+}) satisfies PageServerLoad;

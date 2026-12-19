@@ -70,10 +70,39 @@ export async function playAlert(hidden: boolean): Promise<boolean> {
   return true;
 }
 
+/**
+ * 鳴らす先を切り替えるときに音量を入れ替える速さ (秒。`setTargetAtTime` の時定数。30 ms ほどで入れ替わる)。
+ * 繋ぎ替えると、その瞬間に音が欠けてプツッと鳴るので、両方を繋いだまま音量だけを入れ替える
+ */
+const SWITCH_FADE = 0.01;
+
+/**
+ * `<audio>` が鳴り始めてから、裏に回ったときにそちらへ音量を入れ替えてよくなるまで (ms)。
+ * Chromium は鳴り始めの `<audio>` の側を、約 9 秒 +10% の早回しにし、約 5 秒は −2% まで下がり過ぎてから戻した
+ * (Windows の Vivaldi・v2.77.0 のトレース。再読み込みの直後。#3721)。早回しの間に入れ替えると、高い音がそのまま聞こえた。
+ * −2% の間に入れ替えると低く聞こえるはず (確かめていない)。報告では 15 秒待ってから入れ替えれば変わらなかったので、15 秒にする
+ */
+const SETTLE_MS = 15_000;
+
+/**
+ * `<audio>` から直に戻すとき、直の音を遅らせておく秒数 (`feed`)。`<audio>` の経路は直より遅れて鳴るので、
+ * そのまま戻すと差のぶん音が先へ飛ぶ。差は 47〜78 ms (平均 54〜64 ms) だった (Windows の Vivaldi・出力 44.1 kHz・v2.78.0 のトレース。
+ * #3721)。その真ん中あたりに置く。外れても十数 ms で、入れ替えのフェード (`SWITCH_FADE`) に紛れる
+ */
+const CATCH_UP_FROM = 0.06;
+
+/**
+ * 遅らせた直の音を、遅れ 0 まで戻す長さ (ms)。その間は音がわずかに速く進む。60 ms を 20 秒で詰めると +0.3% (約 5 セント) で、
+ * 聞き分けられない幅に収まる
+ */
+const CATCH_UP_MS = 20_000;
+
 /** `<audio>` を通す出口。**要るまで作らない** (`Outlet.route`) */
 interface Through {
   audio: HTMLAudioElement;
   destination: MediaStreamAudioDestinationNode;
+  /** ストリームへ流す音量。見えている間は 0 (`feed`) */
+  gain: GainNode;
 }
 
 /**
@@ -87,15 +116,26 @@ export class Outlet {
   readonly input: GainNode;
   /** 緊急地震速報の音の入力 (`alert`)。音量を掛けずにリミッタへ繋ぐ (`input` は音量 0 で gain が 0 になる) */
   private readonly alertInput: GainNode;
-  /** リミッタが足す大きさを打ち消す (`limiterTrim`)。鳴らす先を差し替えるのはここの後ろ */
+  /** リミッタが足す大きさを打ち消す (`limiterTrim`)。鳴らす先を分けるのはここの後ろ */
   private readonly tail: GainNode;
+  /** ページから直に鳴らす音量。ストリームへ流している間は 0 (`feed`) */
+  private readonly directGain: GainNode;
+  /** 直に鳴らす音の遅れ。ふだんは 0。`<audio>` から戻したときだけ遅らせてから 0 へ戻す (`CATCH_UP_FROM`) */
+  private readonly catchUp: DelayNode;
   /** `<audio>` を通したいか (`want`)。通しているかは `through` */
   private wanted = false;
   /** 止めているか (`hold`)。`<audio>` も止めておく。外から見て「止まっている」と分かるように */
   private held = false;
   /** `<audio>` の出口。一度作ったら破棄するまで使い回す */
   private out: Through | null = null;
+  /** `<audio>` でストリームを鳴らしているか。見えている間は、同じ音を音量 0 で流したストリームを鳴らす (`route`) */
+  private using = false;
+  /** 音をストリームへ流しているか (`through`) */
   private passing = false;
+  /** `<audio>` が鳴り始めた時刻 (`performance.now()`)。止まっている間は null (`SETTLE_MS`) */
+  private playingSince: number | null = null;
+  /** 落ち着いたら出口を決め直す (`SETTLE_MS`) */
+  private settleTimer: ReturnType<typeof setTimeout> | null = null;
   private gone = false;
 
   /**
@@ -123,13 +163,24 @@ export class Outlet {
     this.alertInput = context.createGain();
     this.alertInput.connect(limiter);
     limiter.connect(this.tail);
-    this.tail.connect(context.destination);
+    this.catchUp = context.createDelay(0.2);
+    this.directGain = context.createGain();
+    this.tail.connect(this.catchUp);
+    this.catchUp.connect(this.directGain);
+    this.directGain.connect(context.destination);
+    document.addEventListener("visibilitychange", this.onVisibility);
     live.push(this);
   }
 
+  /** 裏に回った・戻ってきた。音を流す先を決め直す (`route`) */
+  private readonly onVisibility = (): void => {
+    this.route();
+  };
+
   /**
-   * **緊急地震速報の音を鳴らせるか** (`playAlert`)。AudioContext が動いていて (`running`)、止めて `<audio>` を通している間でないとき。
-   * 見えていないタブでは、止めている間は直に鳴らす出口でも鳴らさない (再生を止めて裏に回っている。観ていない)
+   * **緊急地震速報の音を鳴らせるか** (`playAlert`)。AudioContext が動いていて (`running`)、
+   * 再生を止めていない (`held` でない) か、止めていても見えているタブ (`hidden` でなく、ストリームへも流していない) のとき。
+   * 音をストリームへ流すのは裏に回っている間だけなので、`passing` も裏に回っていることを表す
    */
   alertable(hidden: boolean): boolean {
     if (this.gone || this.context.state !== "running") return false;
@@ -180,7 +231,12 @@ export class Outlet {
     return this.passing;
   }
 
-  /** `<audio>` を通したいか (バックグラウンド再生・小窓) */
+  /** **直に鳴らす音のいまの遅れ (秒)。** `<audio>` から戻した直後だけ 0 でない (`CATCH_UP_FROM`)。canvas の時計が引く (`RawEngine.clock`) */
+  get lag(): number {
+    return this.catchUp.delayTime.value;
+  }
+
+  /** `<audio>` を通したいか (バックグラウンド再生・小窓)。音を流すのは裏に回っている間だけ (`route`) */
   want(on: boolean): void {
     this.wanted = on;
     this.route();
@@ -190,21 +246,36 @@ export class Outlet {
   hold(on: boolean): void {
     this.held = on;
     if (on) {
-      if (this.passing) this.out?.audio.pause();
+      if (this.using) this.out?.audio.pause();
       return;
     }
     this.route();
   }
 
   /**
-   * **音の出口を決め直す。** 通したいとき (`wanted`) は、ページから直に鳴らさず、ストリーム
-   * (`createMediaStreamDestination`) にして `<audio>` で鳴らす。
+   * **音の出口を決め直す。** 通したいとき (`wanted`) は、ストリーム (`createMediaStreamDestination`) を
+   * `<audio>` で鳴らし、**裏に回っている間だけ** 音をそのストリームへ流す。
    *
    * Web Audio の音を、ブラウザによっては効果音と同じに扱い、**裏へ回すと止める**
    * (テスラの車載ブラウザ。Chromium 系)。`<audio>` が鳴らしていれば「メディアの再生」で、
    * `<video>` と同じ扱いになる。ロック画面・車の操作にも「再生中」と出て、そこで押された止める・再開は
    * `remote` で伝える。
    *
+   * - **見えている間は、音はページから直に鳴らし、`<audio>` には同じ音を音量 0 で流しておく。**
+   *   見えている間もロック画面・車の操作に出すため。聞こえる音を流すと、Chromium は `<audio>` の側に溜まった遅れを
+   *   早回しで取り戻し、再生を始めた直後に 10 秒ほど音が高くなった (Windows の Vivaldi。#3721)。
+   *   音量 0 で流しておけば、その取り戻しは聞こえない。
+   *   裏に回ったときに初めて流し始めると、`<audio>` の側が空から溜め直すので、しばらく音が低くなり、
+   *   繋ぎ替えた瞬間に途切れた (Vivaldi・Chrome 159。#3721)。両方を繋いだまま、音量だけを入れ替える (`feed`)。
+   *   裏では映像をデコードしないので、音が詰まりにくい。
+   *   音量 0 で流している `<audio>` でも、見えている間にロック画面・車の操作に出るかは確かめていない
+   * - **`<audio>` が鳴り始めてから `SETTLE_MS` の間は、裏に回っても直に鳴らす。** 落ち着いてから入れ替える。
+   *   オンにした直後・選局の直後は `<audio>` が鳴り始め、裏で止めて再開したとき (ロック画面・車の操作) は鳴り始め直すので、
+   *   同じく待つ (オンにした直後・選局の直後も早回しが起きるはず。再開で早回しが起きるかは確かめていない)。
+   *   Web Audio を裏で止めるブラウザ (テスラ) では、この間は音が止まるはず
+   * - **`<audio>` から直に戻すときは、直の音を遅らせてから入れ替える** (`CATCH_UP_FROM`)。`<audio>` の経路は直より遅れて鳴るので、
+   *   そのまま戻すと音が先へ飛んだ (約 0.1 秒。#3721)。遅れは 20 秒かけて無くす。直から `<audio>` へ回すときは、同じ差のぶん
+   *   音が繰り返されるはず (確かめていない)。`<audio>` の遅れは縮められないので、こちらは直さない
    * - **Safari は通さない**。Audio Session を `playback` にすれば裏でも止まらない
    *   (`playbackSession`。iPhone で確かめてある)。iOS で MediaStream を鳴らすと、出口が
    *   通話の扱いに寄ることがあった
@@ -232,11 +303,10 @@ export class Outlet {
         return;
       }
     }
-    if (!this.passing) {
-      this.tail.disconnect();
-      this.tail.connect(out.destination);
-      this.passing = true;
-    }
+    this.using = true;
+    const since = this.playingSince;
+    const settled = since !== null && performance.now() - since >= SETTLE_MS;
+    this.feed(document.visibilityState === "hidden" && settled);
     if (this.held || !out.audio.paused) return;
     const { audio } = out;
     void audio.play().catch(() => {
@@ -248,6 +318,8 @@ export class Outlet {
   destroy(): void {
     if (this.gone) return;
     this.gone = true;
+    document.removeEventListener("visibilitychange", this.onVisibility);
+    this.unsettle();
     const at = live.indexOf(this);
     if (at >= 0) live.splice(at, 1);
     if (this.out !== null) {
@@ -257,31 +329,83 @@ export class Outlet {
     }
   }
 
-  /** 直に鳴らす (`route`) */
+  /** 直に鳴らし、`<audio>` を止める (`route`) */
   private direct(): void {
-    if (!this.passing) return;
-    this.passing = false;
-    this.tail.disconnect();
-    this.tail.connect(this.context.destination);
+    this.feed(false);
+    if (!this.using) return;
+    this.using = false;
     this.out?.audio.pause();
+  }
+
+  /**
+   * 音をストリームへ流す (true) か、ページから直に鳴らす (false)。**繋ぎ替えずに音量だけを入れ替える**
+   * (`SWITCH_FADE`。ストリームは作ったときから繋いである)
+   */
+  private feed(stream: boolean): void {
+    const out = this.out;
+    if (stream === this.passing || (stream && out === null)) return;
+    const at = this.context.currentTime;
+    const fade = (gain: GainNode, to: number) => {
+      gain.gain.cancelScheduledValues(at);
+      gain.gain.setTargetAtTime(to, at, SWITCH_FADE);
+    };
+    /*
+     * `<audio>` から戻すときは、直の音を遅らせてそろえてから入れ替え、ゆっくり遅れを無くす (`CATCH_UP_FROM`)。
+     * 置き直すのは直の音量がほぼ 0 の今だけ。裏へ回すときは触らない (遅れが残っていても直の音量は 0 へ向かう。
+     * 途中で取り消すと値が跳んでクリックになる)
+     */
+    if (!stream) {
+      const delay = this.catchUp.delayTime;
+      delay.cancelScheduledValues(at);
+      delay.setValueAtTime(CATCH_UP_FROM, at);
+      delay.linearRampToValueAtTime(0, at + CATCH_UP_MS / 1000);
+    }
+    fade(this.directGain, stream ? 0 : 1);
+    if (out !== null) fade(out.gain, stream ? 1 : 0);
+    this.passing = stream;
+  }
+
+  /** `<audio>` が止まった。鳴り始めの時刻を忘れる (`SETTLE_MS`) */
+  private unsettle(): void {
+    this.playingSince = null;
+    if (this.settleTimer !== null) clearTimeout(this.settleTimer);
+    this.settleTimer = null;
   }
 
   private makeOut(): Through {
     const destination = this.context.createMediaStreamDestination();
+    const gain = this.context.createGain();
+    gain.gain.value = 0;
+    this.tail.connect(gain);
+    gain.connect(destination);
     const audio = document.createElement("audio");
     audio.setAttribute("data-testid", this.testid);
     audio.srcObject = destination.stream;
     /*
      * **外から止められた・再開されたら伝える。** こちらが止めた・再開したもの
-     * (`held` と合っている) と、直に鳴らしている間のものには反応しない
+     * (`held` と合っている) と、`<audio>` を使っていない間のものには反応しない
      */
     const sync = () => {
-      if (this.gone || !this.passing || audio.paused === this.held) return;
+      if (this.gone || !this.using || audio.paused === this.held) return;
       this.remote(audio.paused);
     };
     audio.addEventListener("pause", sync);
     audio.addEventListener("play", sync);
+    /*
+     * 止まっていたところから鳴り始めたら数え始める (`SETTLE_MS`)。鳴っている途中の 'playing' (待ちからの戻り) では
+     * 数え直さない (裏でストリームへ流している間に直へ戻さない)。落ち着いたら、裏に回っていればストリームへ切り替える。
+     * 止めた直後で 'pause' がまだ届いていなければ、決め直さない (`route` が `play()` を呼んで、止めた操作を取り消さない)
+     */
+    audio.addEventListener("playing", () => {
+      if (this.gone || this.playingSince !== null) return;
+      this.playingSince = performance.now();
+      this.settleTimer = setTimeout(() => {
+        this.settleTimer = null;
+        if (!audio.paused) this.route();
+      }, SETTLE_MS);
+    });
+    audio.addEventListener("pause", () => this.unsettle());
     this.place(audio);
-    return { audio, destination };
+    return { audio, destination, gain };
   }
 }

@@ -48,9 +48,10 @@ function decoderBase(): string {
  * 鳴らすときの出口の遅れ (`baseLatency + outputLatency`。`latencyHint: 'playback'` で
  * 大きめ) を通らず、代わりに `<audio>` の側の出口を通る。その遅れはページから読めないので
  * 見込みで置く。**少なめに置く**。外れても「音が映像より遅れる」側にずれる (人は音が先に
- * 来るほうに気づきやすい)。実測は docs/stream.md#時計は鳴っている音-リップシンク
+ * 来るほうに気づきやすい)。Windows の Vivaldi のトレースでは、組んでから鳴るまで 106〜116 ms だった (#3721)。
+ * 実測は docs/stream.md#時計は鳴っている音-リップシンク
  */
-const STREAM_OUT = 0.03;
+const STREAM_OUT = 0.09;
 
 interface AudioChunk extends Chunk {
   sampleRate: number;
@@ -70,7 +71,7 @@ export interface RawEvents {
    */
   gaveUp(reason: string, slow?: string): void;
   /**
-   * 外から止められた・再開された (`paused`)。**`<audio>` を通している間だけ**。
+   * 外から止められた・再開された (`paused`)。**`<audio>` を鳴らしている間 (バックグラウンド再生・小窓) だけ**。
    * ロック画面・車のハンドルの再生ボタン・ブラウザの再生中の通知は `<audio>` を直に
    * 止めるので、画面の「止めているか」をそれに合わせる (`Outlet.route`)
    */
@@ -90,7 +91,7 @@ export class RawEngine {
   private readonly context: AudioContext;
   /** 音を消す (`mute`)。この後ろが音量・リミッタ・鳴らす先 (`outlet`) */
   private readonly gain: GainNode;
-  /** 音量・リミッタ・鳴らす先 (`#lib/sound.ts`)。バックグラウンド再生・小窓では `<audio>` を通す */
+  /** 音量・リミッタ・鳴らす先 (`#lib/sound.ts`)。バックグラウンド再生・小窓では、裏に回ったら `<audio>` を通す */
   private readonly outlet: Outlet;
   private readonly playout: Playout<AudioChunk>;
   private readonly nodes = new Set<AudioBufferSourceNode>();
@@ -159,7 +160,7 @@ export class RawEngine {
     target: number,
     private readonly events: RawEvents,
     background: boolean,
-    private readonly input: RawInput,
+    input: RawInput,
     chase: boolean,
   ) {
     this.playout = new Playout(target);
@@ -563,7 +564,7 @@ export class RawEngine {
    * **`<audio>` を通している間は、引くものを差し替える** (`Outlet.route`)。音は組んだその場でストリームに
    * 乗るので、ページの出口の遅れ (`baseLatency + outputLatency`) は掛からず、`<audio>` の
    * 出口の遅れ (`STREAM_OUT`) が掛かる。滑らかさは `getOutputTimestamp` の組のまま使い、
-   * PTS をその差だけ先へずらす
+   * PTS をその差だけずらす (負なら後ろへ)。`<audio>` から直に戻した直後は、直の音を遅らせている (`Outlet.lag`) ので、そのぶん後ろへずらす
    */
   private clock(): { pts: number; at: number } | null {
     if (this.wall) {
@@ -573,14 +574,14 @@ export class RawEngine {
     }
     const page =
       (this.context.baseLatency || 0) + (this.context.outputLatency || 0);
-    const ahead = this.outlet.through ? page - STREAM_OUT : 0;
+    const ahead = this.outlet.through ? page - STREAM_OUT : -this.outlet.lag;
     const stamp = this.context.getOutputTimestamp();
     const contextTime = stamp.contextTime ?? 0;
     if (contextTime > 0 && stamp.performanceTime !== undefined) {
       const pts = this.playout.position(contextTime + ahead);
       return pts === null ? null : { pts, at: stamp.performanceTime };
     }
-    const latency = this.outlet.through ? STREAM_OUT : page;
+    const latency = this.outlet.through ? STREAM_OUT : page + this.outlet.lag;
     const pts = this.playout.position(this.context.currentTime - latency);
     return pts === null ? null : { pts, at: performance.now() };
   }
